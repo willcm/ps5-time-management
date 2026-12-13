@@ -38,7 +38,7 @@ class TrackingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         Clock.current = datetime(2026, 12, 13, 12)
-        for module in ['models.time_manager', 'mqtt.handler', 'shutdown.manager']:
+        for module in ['models.time_manager', 'models.session_ledger', 'mqtt.handler', 'shutdown.manager', 'routes.api']:
             p = patch(module + '.datetime', Clock)
             p.start()
             self.addCleanup(p.stop)
@@ -52,6 +52,7 @@ class TrackingTests(unittest.TestCase):
         self.mqtt.publish.return_value.rc = 0
         shutdown.warning_timers.clear()
         shutdown.user_warning_until.clear()
+        shutdown.last_standby_request.clear()
         shutdown.set_dependencies(self.tm, self.mqtt, True, {})
         handler.set_dependencies(self.tm, self.mqtt, False, {}, set(), {}, None,
                                  shutdown.apply_shutdown_policy,
@@ -61,8 +62,16 @@ class TrackingTests(unittest.TestCase):
         Clock.current += timedelta(seconds=seconds)
 
     def update(self, players, activity='playing', power='AWAKE'):
+        self.players = players
         handler.handle_device_update('console', {'players': players, 'activity': activity,
             'power': power, 'device_status': 'online', 'title_name': 'Fortnite'})
+
+    def play_for(self, seconds):
+        while seconds:
+            step = min(seconds, 5)
+            self.advance(step)
+            self.update(self.players)
+            seconds -= step
 
     def users(self):
         return {s['user'] for s in self.tm.active_sessions.values()}
@@ -72,9 +81,9 @@ class TrackingTests(unittest.TestCase):
 
     def test_late_join_starts_and_counts_both_players(self):
         self.update(['Eddie'])
-        self.advance(60)
+        self.play_for(60)
         self.update(['Eddie', 'Thomas'])
-        self.advance(120)
+        self.play_for(120)
         self.assertEqual(self.users(), {'Eddie', 'Thomas'})
         self.assertEqual(self.tm.get_user_time_today('Eddie'), 3)
         self.assertEqual(self.tm.get_user_time_today('Thomas'), 2)
@@ -109,11 +118,12 @@ class TrackingTests(unittest.TestCase):
     def test_global_limit_applies_to_both_accounts(self):
         self.tm.set_global_setting('default_daily_limit_minutes', 1)
         self.update(['Eddie', 'Thomas'])
-        self.advance(59)
+        self.play_for(59)
         for user in ['Eddie', 'Thomas']:
             self.assertEqual(self.tm.get_user_limit_for_today(user), 1)
             self.assertFalse(self.tm.check_limit_exceeded(user))
         self.advance(1)
+        self.update(['Eddie', 'Thomas'])
         check_timers_once(self.tm, {}, shutdown.apply_shutdown_policy)
         self.assertTrue(self.tm.check_limit_exceeded('Thomas'))
         self.assertTrue(self.commands())
@@ -126,7 +136,7 @@ class TrackingTests(unittest.TestCase):
                         Mock(), Mock(), {}, None, {})
         self.tm.set_global_setting('default_daily_limit_minutes', 120)
         self.update(['Eddie', 'Thomas'])
-        self.advance(120)
+        self.play_for(120)
         with app.test_client() as client:
             for user in ['Eddie', 'Thomas']:
                 stats = client.get(f'/api/users/{user}/stats').get_json()
@@ -151,7 +161,7 @@ class TrackingTests(unittest.TestCase):
         self.tm.set_global_setting('enable_auto_shutdown', False)
         self.tm.set_global_setting('default_daily_limit_minutes', 0)
         self.update(['Eddie', 'Thomas'])
-        self.advance(60)
+        self.play_for(60)
         check_timers_once(self.tm, {}, shutdown.apply_shutdown_policy)
         self.assertEqual(self.tm.get_user_time_today('Thomas'), 1)
         self.assertFalse(self.commands())
@@ -160,32 +170,32 @@ class TrackingTests(unittest.TestCase):
     def warning(self):
         self.tm.set_global_setting('default_daily_limit_minutes', 5)
         self.update(['Thomas'])
-        self.advance(60)
+        self.play_for(60)
         check_timers_once(self.tm, {}, shutdown.apply_shutdown_policy)
         return shutdown.warning_timers[('Thomas', 'console')]
 
     def test_warning_uses_remaining_time_and_is_not_duplicated(self):
         timer = self.warning()
         self.assertEqual(timer.seconds, 240)
-        self.advance(60)
+        self.play_for(60)
         check_timers_once(self.tm, {}, shutdown.apply_shutdown_policy)
         self.assertIs(shutdown.warning_timers[('Thomas', 'console')], timer)
         self.assertFalse(self.commands())
-        self.advance(180)
+        self.play_for(180)
         timer.callback()
         self.assertEqual(len(self.commands()), 1)
 
     def test_increased_limit_prevents_old_timer_shutdown(self):
         timer = self.warning()
         self.tm.set_global_setting('default_daily_limit_minutes', 60)
-        self.advance(240)
+        self.play_for(240)
         timer.callback()
         self.assertFalse(self.commands())
 
     def test_disabled_shutdown_prevents_old_timer_shutdown(self):
         timer = self.warning()
         self.tm.set_global_setting('enable_auto_shutdown', False)
-        self.advance(240)
+        self.play_for(240)
         timer.callback()
         self.assertFalse(self.commands())
 
@@ -193,7 +203,7 @@ class TrackingTests(unittest.TestCase):
         timer = self.warning()
         self.advance(31)
         self.update(['Eddie'])
-        self.advance(240)
+        self.play_for(240)
         timer.callback()
         self.assertFalse(self.commands())
 

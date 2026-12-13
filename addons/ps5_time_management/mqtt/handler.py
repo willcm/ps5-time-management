@@ -1,6 +1,7 @@
 """MQTT message handlers for PS5 Time Management add-on"""
 import logging
 from datetime import datetime
+from threading import Thread
 from models.time_manager import set_latest_device_status
 
 logger = logging.getLogger(__name__)
@@ -39,83 +40,70 @@ def set_dependencies(tm, mqtt, mqtt_conn, cfg, discovered, latest_status, debug_
     publish_user_sensors_func = publish_func
 
 
-def handle_device_update(ps5_id, data):
-    """Handle complete device update from ps5-mqtt"""
-    logger.debug(f"Processing device update for PS5 {ps5_id}: {data}")
-    
-    # Extract players from the message
+def handle_device_update(ps5_id, data, retained=False):
+    """Reconcile fresh player sightings, retaining only confirmed play intervals."""
+    if retained or not isinstance(data, dict):
+        return
     players = data.get('players') or []
-    
-    power = data.get('power')
-    device_status = data.get('device_status')
-    activity = data.get('activity')
-    
-    # NOW update latest device status snapshot
-    try:
-        latest_device_status.update({
-            'ps5_id': ps5_id,
-            'power': power or latest_device_status.get('power'),
-            'device_status': device_status or latest_device_status.get('device_status'),
-            'activity': activity or latest_device_status.get('activity'),
-            'players': players or [],
-            'title_id': data.get('title_id'),
-            'title_name': data.get('title_name'),
-            'title_image': data.get('title_image'),
-            'last_update': datetime.now().isoformat()
-        })
-        # Update the models module so PS5TimeManager can access it
-        set_latest_device_status(latest_device_status)
-    except Exception as e:
-        logger.warning(f"Failed updating latest device status: {e}")
-    if players:
-        for player in players:
-            if player and player not in discovered_users:
-                discovered_users.add(player)
-                # Persist the discovered user so it survives restarts/updates
-                time_manager.add_user_if_new(player)
-                logger.info(f"Discovered new user: {player}")
-                # Publish sensors for new user
-                if publish_user_sensors_func:
-                    publish_user_sensors_func(player)
-    
-    # Account polls arrive separately: a player may appear after the console is
-    # already playing, and may briefly disappear while the next poll completes.
-    playing = (activity == 'playing' and power != 'STANDBY'
-               and not (power == 'UNKNOWN' and device_status == 'offline'))
+    if not isinstance(players, list) or any(not isinstance(p, str) for p in players):
+        logger.warning("Ignoring invalid player list for %s", ps5_id)
+        return
+    if data.get('power') not in ('AWAKE', 'STANDBY', 'UNKNOWN'):
+        return
+    if data.get('device_status') not in ('online', 'offline'):
+        return
+    if data.get('activity') not in ('playing', 'idle', 'none'):
+        return
+    players = list(dict.fromkeys(p for p in players if p))
     now = datetime.now()
-    grace_seconds = 30
-    for session_id, session in list(time_manager.active_sessions.items()):
-        if session.get('ps5_id') != ps5_id:
-            continue
-        if not playing:
-            time_manager.end_session(session_id)
-        elif session['user'] in players:
-            session['last_seen_at'] = now
-            session['game'] = data.get('title_name') or 'Unknown Game'
-        else:
-            last_seen = session.setdefault('last_seen_at', now)
-            if (now - last_seen).total_seconds() >= grace_seconds:
-                time_manager.end_session(session_id)
-
-    if playing:
+    new_users = []
+    new_game = False
+    with time_manager.session_lock:
+        time_manager.expire_sessions()
+        latest_device_status.update({
+            'ps5_id': ps5_id, 'power': data['power'],
+            'device_status': data['device_status'], 'activity': data['activity'],
+            'players': players, 'title_id': data.get('title_id'),
+            'title_name': data.get('title_name'), 'title_image': data.get('title_image'),
+            'last_update': now.isoformat()})
+        set_latest_device_status(latest_device_status)
         for player in players:
-            if not player or any(s['user'] == player and s.get('ps5_id') == ps5_id
-                                 for s in list(time_manager.active_sessions.values())):
+            if player not in discovered_users:
+                time_manager.add_user_if_new(player)
+                discovered_users.add(player)
+                new_users.append(player)
+        playing = (data['activity'] == 'playing' and data['power'] == 'AWAKE'
+                   and data['device_status'] == 'online')
+        for session_id, session in list(time_manager.active_sessions.items()):
+            if session['ps5_id'] != ps5_id:
                 continue
-            game_name = data.get('title_name') or 'Unknown Game'
-            # Track play even while a warning is pending or auto-shutdown is off.
-            session_id = time_manager.start_session(player, game_name, ps5_id)
-            if not session_id:
-                continue
-            time_manager.active_sessions[session_id]['last_seen_at'] = now
-            if data.get('title_image'):
-                time_manager.cache_game_image(game_name, data['title_image'])
-            if not time_manager.get_user_access(player):
-                apply_shutdown_policy_func(player, ps5_id, reason='access_disabled')
-            elif time_manager.check_limit_exceeded(player):
-                apply_shutdown_policy_func(player, ps5_id, reason='limit_reached', immediate=True)
-
-    # Update sensor states for all discovered users (only if MQTT is ready)
+            if not playing:
+                time_manager.end_session(session_id)
+            elif session['user'] not in players:
+                # Wait briefly for the next account poll, without billing the
+                # waiting time or allowing this absent player to shut down others.
+                session['missing'] = True
+        if playing:
+            for player in players:
+                game = data.get('title_name') or 'Unknown Game'
+                existing = next((key for key, s in time_manager.active_sessions.items()
+                                 if s['user'] == player and s['ps5_id'] == ps5_id), None)
+                if existing:
+                    time_manager.confirm_session(existing, game)
+                else:
+                    time_manager.start_session(player, game, ps5_id)
+                    new_game = True
+                if not time_manager.get_user_access(player):
+                    apply_shutdown_policy_func(player, ps5_id, reason='access_disabled')
+                elif time_manager.check_limit_exceeded(player):
+                    apply_shutdown_policy_func(player, ps5_id, reason='limit_reached', immediate=True)
+    for player in new_users:
+        if publish_user_sensors_func:
+            publish_user_sensors_func(player)
+    if new_game and data.get('title_image'):
+        # Network image requests must not stall processing of player updates.
+        Thread(target=time_manager.cache_game_image,
+               args=(data.get('title_name') or 'Unknown Game', data['title_image']), daemon=True).start()
     if mqtt_connected and mqtt_client is not None:
         update_all_sensor_states_func()
 

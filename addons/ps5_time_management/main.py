@@ -104,8 +104,6 @@ current_session = {
 # PS5TimeManager class has been moved to models/time_manager.py
 # Initialize time manager
 time_manager = None
-# Track sessions awaiting MQTT verification on startup
-pending_session_restorations = {}  # ps5_id -> list of session dicts
 
 def discover_users_from_ps5_mqtt():
     """Discover users from ps5-mqtt configuration and MQTT topics"""
@@ -130,7 +128,10 @@ def update_user_sensor_states(user):
 def on_connect(client, userdata, flags, reason_code, properties):
     """Callback when connected to MQTT broker"""
     global mqtt_connected
-    mqtt_connected = True
+    mqtt_connected = reason_code == 0
+    if not mqtt_connected:
+        logger.error("MQTT connection rejected: %s", reason_code)
+        return
     logger.info(f"MQTT on_connect callback: reason_code={reason_code}, flags={flags}")
     
     # Update shutdown manager with connected client
@@ -156,15 +157,11 @@ def on_connect(client, userdata, flags, reason_code, properties):
         # Discover users from ps5-mqtt configuration
         discover_users_from_ps5_mqtt()
         
-        # Subscribe to ps5-mqtt topics with QoS 1 to ensure we receive retained messages
+        # Subscribe to device updates; retained snapshots are ignored by on_message.
         topic_prefix = config.get('mqtt_topic_prefix', 'ps5-mqtt')
         subscribe_topic = f"{topic_prefix}/#"
-        logger.info(f"Subscribing to MQTT topic: {subscribe_topic} (QoS 1 for retained messages)")
+        logger.info(f"Subscribing to MQTT topic: {subscribe_topic} (QoS 1)")
         client.subscribe(subscribe_topic, qos=1)
-        
-        # If we have pending session restorations, log which PS5s we're waiting for
-        if pending_session_restorations:
-            logger.info(f"Waiting for retained MQTT messages from {len(pending_session_restorations)} PS5(s) to verify session restoration")
         
         logger.info(f"Subscribed to MQTT topics with prefix: {topic_prefix}")
         # Publish discovery for all known users now that we're connected
@@ -175,11 +172,11 @@ def on_connect(client, userdata, flags, reason_code, properties):
             # Immediately publish current states so entities have retained values
             update_all_sensor_states()
             
-            # Log current active sessions after MQTT connection (restoration may happen via retained messages)
+            # Log sessions once fresh updates have had a chance to arrive.
             if time_manager:
-                # Give a moment for retained messages to arrive, then log sessions
+                # Give fresh polls a moment to arrive, then log sessions
                 def log_sessions_delayed():
-                    time.sleep(2)  # Wait 2 seconds for retained messages to arrive
+                    time.sleep(2)  # Wait briefly for fresh messages
                     if time_manager:
                         time_manager.log_all_active_sessions()
                 threading.Thread(target=log_sessions_delayed, daemon=True).start()
@@ -189,119 +186,38 @@ def on_connect(client, userdata, flags, reason_code, properties):
         logger.error(f"Failed to connect to MQTT broker with code {reason_code}")
 
 def on_message(client, userdata, msg):
-    """Callback when message received from MQTT broker"""
-    topic = msg.topic
-    payload = msg.payload.decode('utf-8')
-    
-    # Log ALL MQTT messages we receive
-    logger.debug(f"MQTT MESSAGE RECEIVED - Topic: {topic}, Payload: {payload}")
-    
+    """Accept only fresh, complete device updates; ignore broker replays."""
+    if msg.retain or getattr(msg, 'dup', False):
+        return
+    prefix = config.get('mqtt_topic_prefix', 'ps5-mqtt') + '/'
+    if not msg.topic.startswith(prefix):
+        return
+    ps5_id = msg.topic[len(prefix):]
+    if not ps5_id or '/' in ps5_id:
+        return
     try:
-        # Parse topic to get PS5 ID and early-ignore non-JSON topics
-        parts = topic.split('/')
-        # Availability, account and command topics are not device JSON.
-        if len(parts) != 2 or parts[0] != config.get('mqtt_topic_prefix', 'ps5-mqtt'):
-            return
-        
-        data = json.loads(payload)
-        logger.debug(f"Parsed MQTT data: {data}")
-        
-        if len(parts) >= 2:
-            ps5_id = parts[1]
-            logger.debug(f"Extracted PS5 ID: {ps5_id}")
-            
-            # Handle the main ps5-mqtt/{device_id} topic which contains all device info
-            if len(parts) == 2 and parts[0] == config.get('mqtt_topic_prefix', 'ps5-mqtt'):
-                logger.debug(f"Processing as device update for PS5 {ps5_id}")
-                # Check if this is a retained message that can verify pending sessions
-                handle_session_restoration(ps5_id, data)
-                handle_device_update(ps5_id, data)
-            else:
-                logger.debug(f"Ignoring non-device topic: {parts}")
-                
-    except json.JSONDecodeError:
-        logger.error(f"Failed to parse JSON from topic {topic}, payload: {payload}")
-    except Exception as e:
-        logger.error(f"Error handling MQTT message: {e}")
+        data = json.loads(msg.payload.decode('utf-8'))
+        handle_device_update(ps5_id, data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        logger.warning('Invalid device JSON on topic %s', msg.topic)
+    except Exception:
+        logger.exception('Could not process device update for %s', ps5_id)
 
-def handle_session_restoration(ps5_id, data):
-    """Check if pending sessions should be restored based on MQTT retained message"""
-    global pending_session_restorations, time_manager
-    
-    # Check if we have pending sessions for this PS5
-    if ps5_id not in pending_session_restorations:
-        return  # No pending sessions for this PS5
-    
-    pending_sessions = pending_session_restorations[ps5_id]
-    if not pending_sessions:
-        return  # Empty list
-    
-    # Get current power state from MQTT message
-    power = data.get('power')
-    device_status = data.get('device_status')
-    activity = data.get('activity')
-    players = data.get('players', [])
-    
-    logger.info(f"Checking session restoration for PS5 {ps5_id}: power={power}, device_status={device_status}, activity={activity}, players={players}")
-    
-    # According to ps5-mqtt-plugin-doc.txt:
-    # - AWAKE = session should be active
-    # - STANDBY = session should be ended
-    # - UNKNOWN + offline = device unreachable, session should be ended
-    
-    if power == 'AWAKE' and device_status == 'online':
-        # PS5 is still awake - restore sessions
-        logger.info(f"PS5 {ps5_id} is AWAKE - restoring {len(pending_sessions)} session(s)")
-        for session in pending_sessions:
-            try:
-                # Only restore if the user is still in the players list (or if activity is playing/idle)
-                # This ensures we're restoring the right session
-                user = session['user']
-                should_restore = False
-                
-                if activity == 'playing' and user in players:
-                    # User is actively playing - definitely restore
-                    should_restore = True
-                    logger.info(f"Restoring session for {user} - they are actively playing on PS5 {ps5_id}")
-                elif activity in ['playing', 'idle']:
-                    # PS5 is awake and active, but we can't verify user from players list
-                    # Still restore - better to over-restore than miss sessions
-                    # The session will be corrected when we get the next update with players
-                    should_restore = True
-                    logger.info(f"Restoring session for {user} - PS5 {ps5_id} is AWAKE (activity: {activity})")
-                
-                if should_restore:
-                    time_manager.restore_session(
-                        session['db_id'],
-                        session['user'],
-                        session['game'],
-                        session['start_time'],
-                        session['ps5_id']
-                    )
-                else:
-                    # PS5 is awake but user not in players - mark as ended
-                    logger.info(f"PS5 {ps5_id} is AWAKE but {user} not in players list - marking session as ended")
-                    time_manager.mark_session_ended(session['db_id'], ended_normally=False)
-            except Exception as e:
-                logger.error(f"Failed to restore session {session.get('db_id')}: {e}")
-    else:
-        # PS5 is STANDBY or UNKNOWN - mark all sessions as ended
-        logger.info(f"PS5 {ps5_id} is {power} (status: {device_status}) - marking {len(pending_sessions)} session(s) as ended")
-        for session in pending_sessions:
-            try:
-                # Mark as ended with ended_normally=False since the plugin restarted
-                time_manager.mark_session_ended(session['db_id'], ended_normally=False)
-                logger.info(f"Marked session {session['db_id']} for {session['user']} as ended (PS5 went to {power})")
-            except Exception as e:
-                logger.error(f"Failed to mark session {session.get('db_id')} as ended: {e}")
-    
-    # Clear pending sessions for this PS5 - we've handled them
-    del pending_session_restorations[ps5_id]
-    logger.info(f"Cleared pending session restorations for PS5 {ps5_id}")
-    
-    # If all pending restorations are complete, log summary of active sessions
-    if not pending_session_restorations and time_manager:
-        time_manager.log_all_active_sessions()
+
+def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
+    """Freeze totals at saved confirmations as soon as the broker is lost."""
+    global mqtt_connected
+    mqtt_connected = False
+    if time_manager:
+        time_manager.pause_tracking()
+    set_shutdown_dependencies(time_manager, mqtt_client, False, config)
+    set_handler_dependencies(time_manager, mqtt_client, False, config, discovered_users,
+                            latest_device_status, debug_user_name, apply_shutdown_policy,
+                            start_shutdown_warning, update_all_sensor_states, publish_user_sensors)
+    set_sensor_dependencies(time_manager, mqtt_client, False, config, discovered_users,
+                            published_sensors, user_warning_until)
+    latest_device_status.update(last_update=None, players=[], activity='none', power='UNKNOWN')
+
 
 def handle_device_update(ps5_id, data):
     """Handle complete device update from ps5-mqtt"""
@@ -406,24 +322,6 @@ def main():
     except Exception as e:
         logger.warning(f"Failed to initialize users from DB: {e}")
     
-    # Load active sessions from database for restoration
-    global pending_session_restorations
-    try:
-        active_sessions = time_manager.get_active_sessions_from_db()
-        if active_sessions:
-            logger.info(f"Found {len(active_sessions)} active session(s) in database that need verification")
-            # Group sessions by PS5 ID
-            for session in active_sessions:
-                ps5_id = session['ps5_id']
-                if ps5_id not in pending_session_restorations:
-                    pending_session_restorations[ps5_id] = []
-                pending_session_restorations[ps5_id].append(session)
-            logger.info(f"Sessions grouped by PS5: {[(ps5_id, len(sessions)) for ps5_id, sessions in pending_session_restorations.items()]}")
-        else:
-            logger.info("No active sessions found in database")
-    except Exception as e:
-        logger.warning(f"Failed to load active sessions from DB: {e}")
-    
     # Get MQTT configuration (automatic or manual)
     mqtt_config = get_mqtt_config()
     
@@ -450,6 +348,7 @@ def main():
     mqtt_client = mqtt.Client(client_id="ps5_time_management", callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
     mqtt_client.on_connect = on_connect
     mqtt_client.on_message = on_message
+    mqtt_client.on_disconnect = on_disconnect
     
     if mqtt_config['user']:
         mqtt_client.username_pw_set(mqtt_config['user'], mqtt_config['password'])

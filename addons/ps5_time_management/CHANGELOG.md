@@ -1,3 +1,29 @@
+# 1.0.4
+
+- Charge only intervals bounded by fresh sightings of the same player, less than
+  30 seconds apart. Brief PS5-MQTT player-list omissions can reconnect a session;
+  a departed player is never charged the final waiting period.
+- Persist each confirmed timestamp. After a crash/restart, settle interrupted
+  sessions at that checkpoint exactly once and start again only on fresh data.
+  Never attribute tracker downtime to an old player.
+- Ignore retained/duplicate broker messages, freeze immediately on disconnect,
+  and expire silent sessions independently every five seconds. Stale or absent
+  players cannot issue automatic shutdown requests.
+- Preserve fractional minutes when sessions finish, split intervals at midnight,
+  keep game changes separate, and serialize accounting updates with stats reads.
+- Keep image downloads off the MQTT callback and coalesce automatic standby
+  retries to at most one request per console every 30 seconds.
+- Show when tracking is waiting for fresh updates.
+
+Completed historical totals and Admin settings are preserved. Legacy interrupted
+sessions without a saved confirmation are not extended to startup time. Before
+upgrading a running older tracker, capture a fresh checkpoint for its current
+players; unverified historical time cannot be reconstructed safely.
+
+Tests include anonymized live multiplayer MQTT replay, all ten pairs among five
+accounts, restarts, retained messages, disconnects, silent updates, departures,
+rounding, midnight, database failures and concurrent statistics reads.
+
 # 1.0.3
 
 - Start tracking each player who joins an already-running game. Tolerate brief

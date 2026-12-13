@@ -5,6 +5,7 @@ import sqlite3
 import logging
 from flask import jsonify, request, render_template
 from datetime import datetime, timedelta
+from models.session_ledger import PRESENCE_TIMEOUT_SECONDS
 from shutdown.manager import enforce_standby
 import shutdown.manager as shutdown_manager
 
@@ -68,9 +69,11 @@ def register_status_routes():
         try:
             # Determine active session details
             active_sessions = []
-            for session_id, session in list(time_manager.active_sessions.items()):
+            for session_id, session in list(time_manager.session_snapshot().items()):
                 started = session['start_time']
-                elapsed_seconds = int((datetime.now() - started).total_seconds())
+                elapsed_seconds = int(time_manager.confirmed_seconds(session))
+                if not time_manager.session_is_confirmed(session):
+                    continue
                 active_sessions.append({
                     'user': session['user'],
                     'game': session['game'],
@@ -80,11 +83,15 @@ def register_status_routes():
                     'elapsed_minutes': elapsed_seconds // 60,
                 })
 
+            last_update = latest_device_status.get('last_update')
+            fresh = bool(last_update and 0 <= (datetime.now() - datetime.fromisoformat(last_update)).total_seconds()
+                         < PRESENCE_TIMEOUT_SECONDS)
             status = {
+                'tracking_available': fresh,
                 'power': latest_device_status.get('power'),
                 'device_status': latest_device_status.get('device_status'),
                 'activity': latest_device_status.get('activity'),
-                'players': latest_device_status.get('players') or [],
+                'players': (latest_device_status.get('players') or []) if fresh else [],
                 'title': {
                     'id': latest_device_status.get('title_id'),
                     'name': latest_device_status.get('title_name'),
@@ -134,9 +141,9 @@ def register_user_routes():
         
         # Get active session info for context
         active_session_info = []
-        for session_id, session in time_manager.active_sessions.items():
+        for session_id, session in time_manager.session_snapshot().items():
             if session['user'] == user:
-                elapsed = (datetime.now() - session['start_time']).total_seconds()
+                elapsed = time_manager.confirmed_seconds(session)
                 active_session_info.append({
                     'game': session['game'],
                     'elapsed_minutes': int(elapsed / 60),
@@ -245,7 +252,7 @@ def register_session_routes():
     def get_active_sessions():
         """Get all active gaming sessions"""
         sessions = []
-        for session_id, session in time_manager.active_sessions.items():
+        for session_id, session in time_manager.session_snapshot().items():
             sessions.append({
                 'session_id': session_id,
                 'user': session['user'],
@@ -325,7 +332,7 @@ def register_debug_routes():
             
             # Get active sessions
             active_sessions = []
-            for session_id, session in time_manager.active_sessions.items():
+            for session_id, session in time_manager.session_snapshot().items():
                 if session['user'] == user:
                     active_sessions.append({
                         'session_id': session_id,

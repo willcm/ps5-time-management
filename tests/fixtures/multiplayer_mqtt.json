@@ -1,0 +1,230 @@
+{
+  "source": "Anonymized live PS5-MQTT device messages, 2026-12-13",
+  "records": [
+    {
+      "seconds": 0.383046,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 0.612028,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 5.853552,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 6.083177,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 11.324534,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 11.498195,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 16.714472,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 17.028781,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 22.283071,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 22.425885,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 27.609604,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 27.91334,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 33.073571,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 33.320829,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 38.520264,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 38.854146,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 43.999046,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA"
+        ],
+        "title_name": "Test game"
+      }
+    },
+    {
+      "seconds": 44.24049,
+      "data": {
+        "power": "AWAKE",
+        "device_status": "online",
+        "activity": "playing",
+        "players": [
+          "PlayerA",
+          "PlayerB"
+        ],
+        "title_name": "Test game"
+      }
+    }
+  ]
+}

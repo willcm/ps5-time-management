@@ -5,6 +5,8 @@ import time
 import logging
 from datetime import datetime, timedelta
 from urllib.request import Request, urlopen
+from threading import RLock
+from models.session_ledger import SessionLedger
 
 logger = logging.getLogger(__name__)
 
@@ -18,12 +20,14 @@ def set_latest_device_status(status):
     latest_device_status = status
 
 
-class PS5TimeManager:
+class PS5TimeManager(SessionLedger):
     def __init__(self, db_path, config=None):
         self.config = config or {}
         self.db_path = db_path
-        self.init_database()
+        self.session_lock = RLock()
         self.active_sessions = {}
+        self.init_database()
+        self.recover_interrupted_sessions()
         self.user_limits = {}
         self.timer_thread = None
     
@@ -117,6 +121,10 @@ class PS5TimeManager:
         except sqlite3.OperationalError:
             pass  # Column already exists
         
+        c.execute("PRAGMA table_info(sessions)")
+        if "last_confirmed_at" not in {row[1] for row in c.fetchall()}:
+            c.execute("ALTER TABLE sessions ADD COLUMN last_confirmed_at TIMESTAMP")
+
         # User stats table - aggregated statistics
         c.execute('''CREATE TABLE IF NOT EXISTS user_stats
                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -204,47 +212,6 @@ class PS5TimeManager:
         conn.close()
         logger.info("Database initialized successfully")
     
-    def start_session(self, user, game, ps5_id):
-        """Start a new gaming session"""
-        # Safety check: Prevent duplicate sessions for same user on same PS5
-        # (Handler should prevent this, but this is a defensive check)
-        for session_id, s in self.active_sessions.items():
-            if s['user'] == user and s.get('ps5_id') == ps5_id:
-                logger.debug(f"Duplicate session suppressed for {user} on PS5 {ps5_id} (existing session: {session_id})")
-                return False
-        
-        session_id = f"{ps5_id}:{user}:{int(time.time())}"
-        start_time = datetime.now()
-        self.active_sessions[session_id] = {
-            'user': user,
-            'game': game,
-            'start_time': start_time,
-            'ps5_id': ps5_id,
-            'warnings_sent': []
-        }
-        
-        # Persist active session to database immediately
-        try:
-            conn = sqlite3.connect(self.db_path)
-            c = conn.cursor()
-            # Store session with active=1 and no end_time
-            c.execute('''INSERT INTO sessions 
-                         (user, game, start_time, ps5_id, active, ended_normally)
-                         VALUES (?, ?, ?, ?, 1, 0)''',
-                     (user, game, start_time, ps5_id))
-            # Get the database ID for this session
-            db_id = c.lastrowid
-            conn.commit()
-            conn.close()
-            # Store DB ID in session dict for later reference
-            self.active_sessions[session_id]['db_id'] = db_id
-            logger.info(f"Started session for user {user} playing {game} on PS5 {ps5_id}")
-        except Exception as e:
-            logger.warning(f"Failed to persist session to database: {e}")
-            # Still return session_id even if DB write failed
-        
-        return session_id
-
     def _ensure_image_dir(self):
         images_dir = '/data/game_images'
         os.makedirs(images_dir, exist_ok=True)
@@ -312,158 +279,6 @@ class PS5TimeManager:
             pass
         return None
     
-    def end_session(self, session_id):
-        """End a gaming session and save to database"""
-        if session_id not in self.active_sessions:
-            logger.warning(f"Session {session_id} not found")
-            return False
-        
-        session = self.active_sessions.pop(session_id)
-        user = session['user']
-        game = session['game']
-        start_time = session['start_time']
-        end_time = datetime.now()
-        duration = (end_time - start_time).total_seconds()
-        db_id = session.get('db_id')
-        
-        # Update existing session in database (if it was persisted)
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        
-        if db_id:
-            # Update the existing session record
-            c.execute('''UPDATE sessions 
-                         SET end_time=?, duration_seconds=?, active=0, ended_normally=1
-                         WHERE id=?''',
-                     (end_time, int(duration), db_id))
-        else:
-            # Fallback: insert new record if no DB ID found
-            c.execute('''INSERT INTO sessions 
-                         (user, game, start_time, end_time, duration_seconds, ps5_id, active)
-                         VALUES (?, ?, ?, ?, ?, ?, 0)''',
-                     (user, game, start_time, end_time, int(duration), session['ps5_id']))
-        
-        # Update daily stats - use proper UPSERT logic
-        today = start_time.date().isoformat()
-        
-        # First, try to get existing stats
-        c.execute('''SELECT total_minutes, session_count FROM user_stats 
-                     WHERE user=? AND date=?''',
-                 (user, today))
-        
-        result = c.fetchone()
-        if result:
-            # Update existing record
-            existing_minutes, existing_sessions = result
-            new_minutes = existing_minutes + int(duration/60)
-            new_sessions = existing_sessions + 1
-            
-            c.execute('''UPDATE user_stats 
-                         SET total_minutes=?, session_count=? 
-                         WHERE user=? AND date=?''',
-                     (new_minutes, new_sessions, user, today))
-        else:
-            # Insert new record
-            c.execute('''INSERT INTO user_stats 
-                         (user, date, total_minutes, session_count)
-                         VALUES (?, ?, ?, ?)''',
-                     (user, today, int(duration/60), 1))
-        
-        # Update game stats - use proper UPSERT logic
-        c.execute('''SELECT minutes_played FROM game_stats 
-                     WHERE user=? AND game=? AND date=?''',
-                 (user, game, today))
-        
-        result = c.fetchone()
-        if result:
-            # Update existing record
-            existing_minutes = result[0]
-            new_minutes = existing_minutes + int(duration/60)
-            
-            c.execute('''UPDATE game_stats 
-                         SET minutes_played=? 
-                         WHERE user=? AND game=? AND date=?''',
-                     (new_minutes, user, game, today))
-        else:
-            # Insert new record
-            c.execute('''INSERT INTO game_stats 
-                         (user, game, date, minutes_played)
-                         VALUES (?, ?, ?, ?)''',
-                     (user, game, today, int(duration/60)))
-        
-        conn.commit()
-        conn.close()
-        
-        logger.info(f"Ended session for user {user} playing {game} ({int(duration/60)} minutes)")
-        return True
-    
-    def get_active_sessions_from_db(self):
-        """Get all active sessions from database (sessions with active=1 or end_time IS NULL)"""
-        try:
-            conn = sqlite3.connect(self.db_path)
-            c = conn.cursor()
-            c.execute('''SELECT id, user, game, start_time, ps5_id 
-                         FROM sessions 
-                         WHERE (active = 1 OR end_time IS NULL)''')
-            rows = c.fetchall()
-            conn.close()
-            # Convert to list of dicts
-            sessions = []
-            for row in rows:
-                start_time = datetime.fromisoformat(row[3]) if isinstance(row[3], str) else row[3]
-                session_info = {
-                    'db_id': row[0],
-                    'user': row[1],
-                    'game': row[2],
-                    'start_time': start_time,
-                    'ps5_id': row[4]
-                }
-                sessions.append(session_info)
-            return sessions
-        except Exception as e:
-            logger.warning(f"Failed to load active sessions from database: {e}")
-            return []
-    
-    def restore_session(self, db_id, user, game, start_time, ps5_id):
-        """Restore a session to active_sessions dict from database"""
-        session_id = f"{ps5_id}:{user}:{int(start_time.timestamp())}"
-        self.active_sessions[session_id] = {
-            'user': user,
-            'game': game,
-            'start_time': start_time,
-            'ps5_id': ps5_id,
-            'warnings_sent': [],
-            'db_id': db_id  # Keep reference to DB ID
-        }
-        logger.info(f"Restored session for {user} playing {game} on PS5 {ps5_id}")
-        return session_id
-    
-    def mark_session_ended(self, db_id, end_time=None, ended_normally=True):
-        """Mark a session as ended in the database without restoring it to active_sessions"""
-        if end_time is None:
-            end_time = datetime.now()
-        try:
-            conn = sqlite3.connect(self.db_path)
-            c = conn.cursor()
-            # Get start_time to calculate duration
-            c.execute('SELECT user, game, start_time, ps5_id FROM sessions WHERE id=?', (db_id,))
-            row = c.fetchone()
-            if row:
-                user = row[0]
-                game = row[1]
-                start_time = datetime.fromisoformat(row[2]) if isinstance(row[2], str) else row[2]
-                ps5_id = row[3]
-                duration = (end_time - start_time).total_seconds()
-                c.execute('''UPDATE sessions 
-                             SET end_time=?, duration_seconds=?, active=0, ended_normally=?
-                             WHERE id=?''',
-                         (end_time, int(duration), 1 if ended_normally else 0, db_id))
-                conn.commit()
-                logger.info(f"Marked session {db_id} as ended for {user} ({int(duration/60)} minutes)")
-            conn.close()
-        except Exception as e:
-            logger.warning(f"Failed to mark session {db_id} as ended: {e}")
-    
     def log_all_active_sessions(self):
         """Log summary of all currently active sessions"""
         if not self.active_sessions:
@@ -472,8 +287,8 @@ class PS5TimeManager:
         
         logger.info(f"=== ACTIVE SESSIONS SUMMARY: {len(self.active_sessions)} session(s) ===")
         now = datetime.now()
-        for session_id, session in self.active_sessions.items():
-            elapsed = (now - session['start_time']).total_seconds()
+        for session_id, session in self.session_snapshot().items():
+            elapsed = self.confirmed_seconds(session)
             elapsed_minutes = elapsed / 60
             logger.info(f"  Session ID: {session_id} | User: {session['user']} | Game: {session['game']} | "
                        f"PS5: {session.get('ps5_id', 'N/A')} | DB ID: {session.get('db_id', 'N/A')} | "
@@ -481,100 +296,14 @@ class PS5TimeManager:
         logger.info("=== END ACTIVE SESSIONS SUMMARY ===")
     
     def get_user_time_today(self, user, rounded=True):
-        """Get total time played today by user (including active sessions)"""
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        today = datetime.now().date().isoformat()
-        
-        # Get completed sessions from database
-        c.execute('''SELECT total_minutes FROM user_stats 
-                     WHERE user=? AND date=?''',
-                 (user, today))
-        
-        result = c.fetchone()
-        completed_time = result[0] if result and result[0] is not None else 0
-        conn.close()
-        
-        # Add time from active sessions
-        active_time = 0
-        active_count = 0
-        for session_id, session in self.active_sessions.items():
-            if session['user'] == user:
-                # Calculate time elapsed in current session
-                elapsed = (datetime.now() - session['start_time']).total_seconds()
-                session_minutes = elapsed / 60
-                active_time += session_minutes
-                active_count += 1
-                logger.debug(f"Active session for {user}: {session['game']} - {session_minutes:.1f} minutes elapsed")
-        
-        total_time = completed_time + active_time
-        logger.debug(f"User {user} time today: {completed_time} min completed (from DB) + {active_time:.1f} min active ({active_count} sessions) = {total_time:.1f} min total")
-        return int(round(total_time)) if rounded else total_time
-    
+        return self.period_minutes(user, rounded=rounded)
+
     def get_user_weekly_time(self, user):
-        """Get total time played in last 7 days by user (including active sessions)"""
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        
-        # Calculate last 7 days start date
-        today = datetime.now().date()
-        seven_days_ago = today - timedelta(days=7)
-        seven_days_ago_str = seven_days_ago.isoformat()
-        
-        # Get completed sessions from database for last 7 days
-        c.execute('''SELECT SUM(total_minutes) FROM user_stats 
-                     WHERE user=? AND date >= ?''',
-                 (user, seven_days_ago_str))
-        
-        result = c.fetchone()
-        completed_time = result[0] if result and result[0] is not None else 0
-        conn.close()
-        
-        # Add time from active sessions (if they started in last 7 days)
-        active_time = 0
-        for session_id, session in self.active_sessions.items():
-            if session['user'] == user:
-                session_date = session['start_time'].date()
-                if session_date >= seven_days_ago:  # Only count sessions from last 7 days
-                    elapsed = (datetime.now() - session['start_time']).total_seconds()
-                    active_time += elapsed / 60  # Convert to minutes
-        
-        total_time = completed_time + active_time
-        logger.debug(f"User {user} weekly time (last 7 days): {completed_time} min completed (from DB) + {active_time:.1f} min active = {total_time:.1f} min total")
-        return int(round(total_time))
-    
+        return self.period_minutes(user, days=7)
+
     def get_user_monthly_time(self, user):
-        """Get total time played in last 30 days by user (including active sessions)"""
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        
-        # Calculate last 30 days start date
-        today = datetime.now().date()
-        thirty_days_ago = today - timedelta(days=30)
-        thirty_days_ago_str = thirty_days_ago.isoformat()
-        
-        # Get completed sessions from database for last 30 days
-        c.execute('''SELECT SUM(total_minutes) FROM user_stats 
-                     WHERE user=? AND date >= ?''',
-                 (user, thirty_days_ago_str))
-        
-        result = c.fetchone()
-        completed_time = result[0] if result and result[0] is not None else 0
-        conn.close()
-        
-        # Add time from active sessions (if they started in last 30 days)
-        active_time = 0
-        for session_id, session in self.active_sessions.items():
-            if session['user'] == user:
-                session_date = session['start_time'].date()
-                if session_date >= thirty_days_ago:  # Only count sessions from last 30 days
-                    elapsed = (datetime.now() - session['start_time']).total_seconds()
-                    active_time += elapsed / 60  # Convert to minutes
-        
-        total_time = completed_time + active_time
-        logger.debug(f"User {user} monthly time (last 30 days): {completed_time} min completed (from DB) + {active_time:.1f} min active = {total_time:.1f} min total")
-        return int(round(total_time))
-    
+        return self.period_minutes(user, days=30)
+
     def get_top_games(self, user, days=30, limit=10):
         """Get top games played by user in the last N days, with images when available"""
         conn = sqlite3.connect(self.db_path)
@@ -643,92 +372,14 @@ class PS5TimeManager:
         return games_with_images
     
     def get_game_time_today(self, user, game):
-        """Get time played for a specific game today (including active sessions)"""
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        today = datetime.now().date().isoformat()
-        
-        # Get completed sessions from database
-        c.execute('''SELECT SUM(minutes_played) FROM game_stats 
-                     WHERE user=? AND game=? AND date=?''',
-                 (user, game, today))
-        
-        result = c.fetchone()
-        completed_time = result[0] if result and result[0] is not None else 0
-        conn.close()
-        
-        # Add time from active sessions for this game
-        active_time = 0
-        for session_id, session in self.active_sessions.items():
-            if session['user'] == user and session['game'] == game:
-                elapsed = (datetime.now() - session['start_time']).total_seconds()
-                active_time += elapsed / 60
-        
-        total_time = completed_time + active_time
-        return int(round(total_time))
-    
+        return self.period_minutes(user, game=game)
+
     def get_game_time_weekly(self, user, game):
-        """Get time played for a specific game in last 7 days (including active sessions)"""
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        
-        # Calculate last 7 days start date
-        today = datetime.now().date()
-        seven_days_ago = today - timedelta(days=7)
-        seven_days_ago_str = seven_days_ago.isoformat()
-        
-        # Get completed sessions from database for last 7 days
-        c.execute('''SELECT SUM(minutes_played) FROM game_stats 
-                     WHERE user=? AND game=? AND date >= ?''',
-                 (user, game, seven_days_ago_str))
-        
-        result = c.fetchone()
-        completed_time = result[0] if result and result[0] is not None else 0
-        conn.close()
-        
-        # Add time from active sessions for this game (if started in last 7 days)
-        active_time = 0
-        for session_id, session in self.active_sessions.items():
-            if session['user'] == user and session['game'] == game:
-                session_date = session['start_time'].date()
-                if session_date >= seven_days_ago:
-                    elapsed = (datetime.now() - session['start_time']).total_seconds()
-                    active_time += elapsed / 60
-        
-        total_time = completed_time + active_time
-        return int(round(total_time))
-    
+        return self.period_minutes(user, days=7, game=game)
+
     def get_game_time_monthly(self, user, game):
-        """Get time played for a specific game in last 30 days (including active sessions)"""
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        
-        # Calculate last 30 days start date
-        today = datetime.now().date()
-        thirty_days_ago = today - timedelta(days=30)
-        thirty_days_ago_str = thirty_days_ago.isoformat()
-        
-        # Get completed sessions from database for last 30 days
-        c.execute('''SELECT SUM(minutes_played) FROM game_stats 
-                     WHERE user=? AND game=? AND date >= ?''',
-                 (user, game, thirty_days_ago_str))
-        
-        result = c.fetchone()
-        completed_time = result[0] if result and result[0] is not None else 0
-        conn.close()
-        
-        # Add time from active sessions for this game (if started in last 30 days)
-        active_time = 0
-        for session_id, session in self.active_sessions.items():
-            if session['user'] == user and session['game'] == game:
-                session_date = session['start_time'].date()
-                if session_date >= thirty_days_ago:
-                    elapsed = (datetime.now() - session['start_time']).total_seconds()
-                    active_time += elapsed / 60
-        
-        total_time = completed_time + active_time
-        return int(round(total_time))
-    
+        return self.period_minutes(user, days=30, game=game)
+
     def get_all_games_stats(self, user):
         """Get stats for all games played by user, organized by period"""
         # Get all unique games for this user
@@ -744,7 +395,7 @@ class PS5TimeManager:
         conn.close()
         
         # Add games from active sessions
-        for session_id, session in self.active_sessions.items():
+        for session_id, session in self.session_snapshot().items():
             if session['user'] == user and session['game'] not in games:
                 games.append(session['game'])
         

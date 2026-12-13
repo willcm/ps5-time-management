@@ -148,8 +148,8 @@ def update_user_sensor_states(user):
         
         # Get current session info
         current_session = None
-        for session_id, session in time_manager.active_sessions.items():
-            if session['user'] == user:
+        for session_id, session in time_manager.session_snapshot().items():
+            if session['user'] == user and time_manager.session_is_confirmed(session):
                 current_session = session
                 break
         
@@ -202,7 +202,7 @@ def update_user_sensor_states(user):
         
         # Log current session info for debugging
         if current_session:
-            elapsed_minutes = (datetime.now() - current_session['start_time']).total_seconds() / 60
+            elapsed_minutes = time_manager.confirmed_seconds(current_session) / 60
             logger.debug(f"Current session for {user}: {current_session['game']} (elapsed: {elapsed_minutes:.1f} min)")
         else:
             logger.debug(f"No active session for {user}")

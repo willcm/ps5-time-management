@@ -14,6 +14,7 @@ mqtt_connected = False  # Will be set by main
 config_dict = {}  # Will be set by main
 user_warning_until = {}  # user -> datetime when warning expires
 warning_timers = {}  # (user, ps5_id) -> Timer
+last_standby_request = {}  # Bound automatic retries and coalesce simultaneous limits.
 
 
 def set_dependencies(tm, mqtt, mqtt_conn, cfg):
@@ -65,6 +66,8 @@ def apply_shutdown_policy(user: str, ps5_id: str, reason: str, immediate: bool =
     """Respect the auto-shutdown toggle and warn only until the actual deadline."""
     if not time_manager or not time_manager.auto_shutdown_enabled():
         return
+    if not time_manager.player_is_confirmed(user, ps5_id):
+        return
     if immediate:
         enforce_standby(ps5_id, user, reason)
         return
@@ -97,19 +100,22 @@ def start_shutdown_warning(user: str, ps5_id: str, delay_seconds=None, reason='t
     mqtt_client.publish(f"ps5_time_management/{user}/warning", "ON", retain=True)
 
     def standby_after_delay():
-        warning_timers.pop(key, None)
-        user_warning_until.pop(user, None)
-        mqtt_client.publish(f"ps5_time_management/{user}/warning", "OFF", retain=True)
-        # A player may leave, a parent may extend the limit, or disable shutdown.
-        if not time_manager.auto_shutdown_enabled():
-            return
-        if not any(s['user'] == user and s.get('ps5_id') == ps5_id
-                   for s in list(time_manager.active_sessions.values())):
-            return
-        still_blocked = (not time_manager.get_user_access(user) if reason == 'access_disabled'
-                         else time_manager.check_limit_exceeded(user))
-        if still_blocked:
-            enforce_standby(ps5_id, user, reason)
+        with time_manager.session_lock:
+            # A cancelled callback must not clear a replacement timer.
+            if warning_timers.get(key) is not timer:
+                return
+            warning_timers.pop(key, None)
+            user_warning_until.pop(user, None)
+            mqtt_client.publish(f"ps5_time_management/{user}/warning", "OFF", retain=True)
+            time_manager.expire_sessions()
+            if not time_manager.auto_shutdown_enabled():
+                return
+            if not time_manager.player_is_confirmed(user, ps5_id):
+                return
+            still_blocked = (not time_manager.get_user_access(user) if reason == 'access_disabled'
+                             else time_manager.check_limit_exceeded(user))
+            if still_blocked:
+                enforce_standby(ps5_id, user, reason)
 
     timer = Timer(delay_seconds, standby_after_delay)
     timer.daemon = True
@@ -120,6 +126,8 @@ def start_shutdown_warning(user: str, ps5_id: str, delay_seconds=None, reason='t
 
 def enforce_standby(ps5_id: str, user: str | None = None, reason: str = 'manual_or_policy'):
     """Immediately enforce standby mode"""
+    if user and not time_manager.player_is_confirmed(user, ps5_id):
+        return
     if not mqtt_client:
         logger.error("MQTT client not initialized")
         return
@@ -127,6 +135,11 @@ def enforce_standby(ps5_id: str, user: str | None = None, reason: str = 'manual_
     if not mqtt_connected:
         logger.error("MQTT client not connected - cannot send standby command")
         return
+
+    now = datetime.now()
+    if user and ps5_id in last_standby_request:
+        if (now - last_standby_request[ps5_id]).total_seconds() < 30:
+            return
     
     global user_warning_until
     # Retire other pending callbacks for this console after enforcing a limit.
@@ -158,9 +171,11 @@ def enforce_standby(ps5_id: str, user: str | None = None, reason: str = 'manual_
         
         # Check if publish was successful
         if result.rc == mqtt.MQTT_ERR_SUCCESS:
+            if user:
+                last_standby_request[ps5_id] = now
             logger.info(f"Published STANDBY command to {standby_topic} (message_id={result.mid})")
             if user:
-                logger.info(f"Enforced standby for {user} due to: {reason}")
+                logger.info(f"Requested standby for {user} due to: {reason}")
         else:
             logger.error(f"Failed to publish STANDBY command - return code: {result.rc}")
     except Exception as e:

@@ -6,7 +6,15 @@ logger = logging.getLogger(__name__)
 
 
 def check_timers_once(time_manager, config, apply_shutdown_policy_func):
+    with time_manager.session_lock:
+        time_manager.expire_sessions()
+        _check_confirmed_players(time_manager, config, apply_shutdown_policy_func)
+
+
+def _check_confirmed_players(time_manager, config, apply_shutdown_policy_func):
     for session in list(time_manager.active_sessions.values()):
+        if not time_manager.session_is_confirmed(session):
+            continue
         user = session['user']
         limit = time_manager.get_user_limit_for_today(user)
         used = time_manager.get_user_time_today(user, rounded=False)
@@ -32,7 +40,7 @@ def check_timers_once(time_manager, config, apply_shutdown_policy_func):
 
 def check_timers(time_manager, config, apply_shutdown_policy_func):
     while True:
-        time.sleep(60)
+        time.sleep(5)
         try:
             check_timers_once(time_manager, config, apply_shutdown_policy_func)
         except Exception:

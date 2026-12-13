@@ -63,3 +63,28 @@ MIT License - feel free to modify and distribute
 ## Credits
 
 Built as a companion to [ps5-mqtt](https://github.com/FunkeyFlo/ps5-mqtt) by FunkeyFlo
+
+
+### Player attribution and interrupted updates
+
+Version 1.0.4 counts confirmed intervals for each player, rather than running a
+clock indefinitely from the last message. Fresh sightings less than 30 seconds
+apart establish continuity; this accommodates PS5-MQTT's alternating account polls.
+A missing player's counter freezes. If they do not reappear within that window,
+the session ends at their last confirmed sighting, without charging the wait.
+A longer gap starts a new interval, even for the same player.
+
+Confirmed timestamps are saved to SQLite. Restart recovery settles each old
+session once at its saved timestamp, then waits for fresh MQTT data. Retained
+broker snapshots and duplicate deliveries do not start tracking. MQTT disconnects
+pause tracking immediately; a five-second watchdog handles silent update loss.
+This deliberately excludes unverified downtime, even if someone kept playing.
+
+The player names still come from PS5-MQTT/PSN. The tracker cannot determine who
+holds a controller or correct an incorrectly labelled account upstream. Brief
+sampling gaps are an estimate of continuous play, not controller-level telemetry.
+
+The upgrade preserves completed historical totals and Admin settings. Older open
+sessions have no durable confirmation timestamp: capture fresh player checkpoints
+before a planned upgrade; otherwise they are closed without inventing downtime.
+Already misattributed historical statistics are not automatically rewritten.

@@ -88,7 +88,7 @@
         const power = (s && s.power) || 'UNKNOWN';
         currentPs5Id = s && s.ps5_id;
         badge.className = 'font-medium text-xs px-2.5 py-0.5 rounded-full ' + badgeFor(power);
-        badge.textContent = statusText(power);
+        badge.textContent = s.tracking_available === false ? 'Tracking paused — waiting for updates' : statusText(power);
         
         // Show standby toggle if PS5 is awake - blue when awake
         if (power === 'AWAKE' && currentPs5Id) {
