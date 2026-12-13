@@ -19,7 +19,6 @@ def load_config():
             log_level = config.get('log_level', 'INFO')
             logger = setup_logging(log_level)
             logger.info(f"Configuration loaded from {config_path}")
-            logger.debug(f"Full configuration: {json.dumps(config, indent=2)}")
             # Set per-user debug if provided
             global debug_user_name
             debug_user_name = config.get('debug_user')

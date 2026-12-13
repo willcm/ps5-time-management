@@ -11,6 +11,8 @@
   outstanding warning can issue standby. Zero-minute days enforce immediately.
 - Ignore non-device MQTT topics before parsing JSON, and reduce routine message logging.
 - Supply an explicit Home Assistant base image for local builds.
+- Use configured MQTT broker settings without an unconditional service-discovery
+  call, and omit credentials from startup logging.
 
 Existing allowances and statistics are preserved. Previously unrecorded playtime
 cannot be reconstructed by this update. Limit checks run every minute; warning timers

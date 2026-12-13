@@ -364,7 +364,6 @@ def load_config():
     log_level = config_dict.get('log_level', 'INFO')
     logger = setup_logging(log_level)
     logger.info(f"Configuration loaded")
-    logger.debug(f"Full configuration: {json.dumps(config_dict, indent=2)}")
     # Set per-user debug if provided
     debug_user_name = config_dict.get('debug_user')
     
@@ -429,7 +428,6 @@ def main():
     mqtt_config = get_mqtt_config()
     
     logger.info(f"MQTT Configuration: {mqtt_config['host']}:{mqtt_config['port']}")
-    logger.debug(f"Full MQTT config: {mqtt_config}")
     
     # Initialize shutdown manager dependencies
     set_shutdown_dependencies(time_manager, None, False, config)  # Will update mqtt_client and mqtt_connected after connection
