@@ -194,13 +194,13 @@ def on_message(client, userdata, msg):
     payload = msg.payload.decode('utf-8')
     
     # Log ALL MQTT messages we receive
-    logger.info(f"MQTT MESSAGE RECEIVED - Topic: {topic}, Payload: {payload}")
+    logger.debug(f"MQTT MESSAGE RECEIVED - Topic: {topic}, Payload: {payload}")
     
     try:
         # Parse topic to get PS5 ID and early-ignore non-JSON topics
         parts = topic.split('/')
-        # Ignore our own command/set subtopics before attempting JSON parse
-        if len(parts) >= 3 and parts[2] in ('command', 'set'):
+        # Availability, account and command topics are not device JSON.
+        if len(parts) != 2 or parts[0] != config.get('mqtt_topic_prefix', 'ps5-mqtt'):
             return
         
         data = json.loads(payload)
@@ -211,7 +211,7 @@ def on_message(client, userdata, msg):
             logger.debug(f"Extracted PS5 ID: {ps5_id}")
             
             # Handle the main ps5-mqtt/{device_id} topic which contains all device info
-            if len(parts) == 2 and parts[0] == 'ps5-mqtt':
+            if len(parts) == 2 and parts[0] == config.get('mqtt_topic_prefix', 'ps5-mqtt'):
                 logger.debug(f"Processing as device update for PS5 {ps5_id}")
                 # Check if this is a retained message that can verify pending sessions
                 handle_session_restoration(ps5_id, data)
@@ -389,7 +389,7 @@ def main():
     
     # Initialize time manager
     db_path = config.get('database_path', '/data/ps5_time_management.db')
-    time_manager = PS5TimeManager(db_path)
+    time_manager = PS5TimeManager(db_path, config)
     
     # Register all Flask routes now that time_manager is initialized
     register_all_routes()

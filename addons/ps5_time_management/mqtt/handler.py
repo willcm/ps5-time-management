@@ -18,10 +18,6 @@ start_shutdown_warning_func = None
 update_all_sensor_states_func = None
 publish_user_sensors_func = None
 
-# Track previous activity state per PS5 to detect transitions
-# Format: {ps5_id: 'playing' | 'idle' | 'none' | None}
-previous_activity_state = {}
-
 
 def set_dependencies(tm, mqtt, mqtt_conn, cfg, discovered, latest_status, debug_user, 
                     shutdown_policy_func, warning_func, sensor_update_func, publish_func):
@@ -48,16 +44,11 @@ def handle_device_update(ps5_id, data):
     logger.debug(f"Processing device update for PS5 {ps5_id}: {data}")
     
     # Extract players from the message
-    players = data.get('players', [])
+    players = data.get('players') or []
     
-    # IMPORTANT: Get previous activity state BEFORE updating latest_device_status
-    # so we can detect transitions properly
     power = data.get('power')
     device_status = data.get('device_status')
     activity = data.get('activity')
-    
-    # Get previous activity state for this PS5 (tracked per device to handle multiple PS5s)
-    prev_activity = previous_activity_state.get(ps5_id)
     
     # NOW update latest device status snapshot
     try:
@@ -87,109 +78,43 @@ def handle_device_update(ps5_id, data):
                 if publish_user_sensors_func:
                     publish_user_sensors_func(player)
     
-    # Handle activity-based sessions - sessions are tied to user activity, not device power
-    # Session lifecycle:
-    # - activity transitions TO 'playing' = start session
-    # - activity transitions FROM 'playing' (to 'idle', 'none', or device goes offline) = end session
-    
-    # Detect activity transition TO 'playing'
-    activity_transitioned_to_playing = (activity == 'playing' and prev_activity != 'playing')
-    # Detect activity transition FROM 'playing'
-    activity_transitioned_from_playing = (prev_activity == 'playing' and activity != 'playing')
-    
-    # Update stored activity state for this PS5 (after checking transitions)
-    previous_activity_state[ps5_id] = activity
-    
-    # Handle transition TO 'playing': Start session
-    if activity_transitioned_to_playing and players:
-        logger.info(f"Activity transitioned to 'playing' on PS5 {ps5_id} - starting session(s)")
-        for player in players:
-            if player:
-                # Check for existing session (shouldn't exist, but defensive)
-                existing_session = None
-                for session_id, session in time_manager.active_sessions.items():
-                    if session['user'] == player and session.get('ps5_id') == ps5_id:
-                        existing_session = session_id
-                        break
-                
-                if existing_session:
-                    logger.debug(f"Session already exists for {player} on PS5 {ps5_id}, skipping")
-                    continue
-                
-                game_name = data.get('title_name', 'Unknown Game')
-                # Check access and limits
-                try:
-                    if not time_manager.get_user_access(player):
-                        logger.warning(f"Access disabled for {player}; applying shutdown policy")
-                        apply_shutdown_policy_func(player, ps5_id, reason='access_disabled')
-                        continue
-                    # Check day-specific limit (returns None if no limit set)
-                    lim = time_manager.get_user_limit_for_today(player)
-                    if lim is not None:
-                        # If limit is 0, they can't play at all - immediate shutdown
-                        if lim == 0:
-                            logger.warning(f"User {player} has 0 minutes allowed today; enforcing immediate standby")
-                            apply_shutdown_policy_func(player, ps5_id, reason='limit_reached', immediate=True)
-                            continue
-                        
-                        current = time_manager.get_user_time_today(player)
-                        if current >= lim:
-                            logger.warning(f"Daily limit reached for {player}; applying shutdown policy")
-                            apply_shutdown_policy_func(player, ps5_id, reason='limit_reached')
-                            continue
-                except Exception:
-                    pass
-                # Cache game image
-                try:
-                    if data.get('title_image') and game_name:
-                        time_manager.cache_game_image(game_name, data.get('title_image'))
-                except Exception:
-                    pass
-                # Check access again
-                if not time_manager.get_user_access(player):
-                    logger.warning(f"Access blocked for {player}; enforcing action")
-                    try:
-                        start_shutdown_warning_func(player, ps5_id)
-                    except Exception as e:
-                        logger.error(f"Failed to start warning for {player}: {e}")
-                    continue
-                
-                session_id = time_manager.start_session(player, game_name, ps5_id)
-                if session_id:
-                    if debug_user_name and debug_user_name == player:
-                        logger.info(f"[DEBUG:{player}] Session started (ID: {session_id}) for game {game_name}")
-                    else:
-                        logger.info(f"Started session for {player} playing {game_name} (ID: {session_id})")
-    
-    # Handle transition FROM 'playing': End sessions
-    elif activity_transitioned_from_playing:
-        logger.info(f"Activity transitioned from 'playing' to '{activity}' on PS5 {ps5_id} - ending session(s)")
-        for session_id, session in list(time_manager.active_sessions.items()):
-            if session['ps5_id'] == ps5_id:
+    # Account polls arrive separately: a player may appear after the console is
+    # already playing, and may briefly disappear while the next poll completes.
+    playing = (activity == 'playing' and power != 'STANDBY'
+               and not (power == 'UNKNOWN' and device_status == 'offline'))
+    now = datetime.now()
+    grace_seconds = 30
+    for session_id, session in list(time_manager.active_sessions.items()):
+        if session.get('ps5_id') != ps5_id:
+            continue
+        if not playing:
+            time_manager.end_session(session_id)
+        elif session['user'] in players:
+            session['last_seen_at'] = now
+            session['game'] = data.get('title_name') or 'Unknown Game'
+        else:
+            last_seen = session.setdefault('last_seen_at', now)
+            if (now - last_seen).total_seconds() >= grace_seconds:
                 time_manager.end_session(session_id)
-                logger.info(f"Ended session due to activity change from 'playing' to '{activity}'")
-    
-    # Handle game updates while activity='playing' (game switches within same session)
-    elif activity == 'playing' and players:
-        # Update game name if it changed for existing sessions
+
+    if playing:
         for player in players:
-            if player:
-                for session_id, session in time_manager.active_sessions.items():
-                    if session['user'] == player and session.get('ps5_id') == ps5_id:
-                        current_game = data.get('title_name', 'Unknown Game')
-                        if session.get('game') != current_game:
-                            session['game'] = current_game
-                            logger.debug(f"Updated game for session: {player} now playing {current_game}")
-                        break
-    
-    # Also handle power state transitions as safety net - if device goes to STANDBY or offline, end sessions
-    if power == 'STANDBY' or (power == 'UNKNOWN' and device_status == 'offline'):
-        # Device went to sleep/offline - end any remaining sessions
-        for session_id, session in list(time_manager.active_sessions.items()):
-            if session['ps5_id'] == ps5_id:
-                time_manager.end_session(session_id)
-                logger.info(f"Ended session due to PS5 {ps5_id} going to {power}")
-    
+            if not player or any(s['user'] == player and s.get('ps5_id') == ps5_id
+                                 for s in list(time_manager.active_sessions.values())):
+                continue
+            game_name = data.get('title_name') or 'Unknown Game'
+            # Track play even while a warning is pending or auto-shutdown is off.
+            session_id = time_manager.start_session(player, game_name, ps5_id)
+            if not session_id:
+                continue
+            time_manager.active_sessions[session_id]['last_seen_at'] = now
+            if data.get('title_image'):
+                time_manager.cache_game_image(game_name, data['title_image'])
+            if not time_manager.get_user_access(player):
+                apply_shutdown_policy_func(player, ps5_id, reason='access_disabled')
+            elif time_manager.check_limit_exceeded(player):
+                apply_shutdown_policy_func(player, ps5_id, reason='limit_reached', immediate=True)
+
     # Update sensor states for all discovered users (only if MQTT is ready)
     if mqtt_connected and mqtt_client is not None:
         update_all_sensor_states_func()

@@ -19,7 +19,8 @@ def set_latest_device_status(status):
 
 
 class PS5TimeManager:
-    def __init__(self, db_path):
+    def __init__(self, db_path, config=None):
+        self.config = config or {}
         self.db_path = db_path
         self.init_database()
         self.active_sessions = {}
@@ -479,7 +480,7 @@ class PS5TimeManager:
                        f"Started: {session['start_time']} | Elapsed: {elapsed_minutes:.1f} minutes")
         logger.info("=== END ACTIVE SESSIONS SUMMARY ===")
     
-    def get_user_time_today(self, user):
+    def get_user_time_today(self, user, rounded=True):
         """Get total time played today by user (including active sessions)"""
         conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
@@ -508,7 +509,7 @@ class PS5TimeManager:
         
         total_time = completed_time + active_time
         logger.debug(f"User {user} time today: {completed_time} min completed (from DB) + {active_time:.1f} min active ({active_count} sessions) = {total_time:.1f} min total")
-        return int(round(total_time))  # Round instead of truncate for better accuracy
+        return int(round(total_time)) if rounded else total_time
     
     def get_user_weekly_time(self, user):
         """Get total time played in last 7 days by user (including active sessions)"""
@@ -852,13 +853,18 @@ class PS5TimeManager:
         if weekly_limits and weekly_limits.get(day_name) is not None:
             return weekly_limits.get(day_name)
         
-        # Fallback to daily_limit_minutes if no per-day limit set
+        # Resolve the same effective limit for the UI, MQTT and enforcement.
         limit_obj = self.get_user_limit(user)
-        if limit_obj:
-            if isinstance(limit_obj, dict):
-                return limit_obj.get('daily_limit_minutes')
-            return limit_obj
-        return None
+        if limit_obj and limit_obj.get('daily_limit_minutes') is not None:
+            return limit_obj['daily_limit_minutes']
+        return int(self.get_global_setting(
+            'default_daily_limit_minutes', self.config.get('default_daily_limit_minutes', 120)))
+
+    def auto_shutdown_enabled(self):
+        value = self.get_global_setting('enable_auto_shutdown')
+        if value is None:
+            return self.config.get('enable_auto_shutdown', True)
+        return str(value).lower() in ('true', '1', 'yes')
 
     def get_user_access(self, user):
         """Return whether the specified user's access is allowed (default True)."""
@@ -893,7 +899,7 @@ class PS5TimeManager:
         if daily_limit == 0:
             return True
         
-        time_today = self.get_user_time_today(user)
+        time_today = self.get_user_time_today(user, rounded=False)
         return time_today >= daily_limit
     
     def get_global_setting(self, key, default=None):

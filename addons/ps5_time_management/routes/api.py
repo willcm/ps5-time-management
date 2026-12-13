@@ -225,7 +225,7 @@ def register_limit_routes():
         return jsonify({
             'daily_limit': daily_limit,
             'current_time': current_time,
-            'remaining': (daily_limit - current_time) if daily_limit is not None else None
+            'remaining': max(0, daily_limit - current_time) if daily_limit is not None else None
         })
 
     @app.route('/api/limits/<user>', methods=['POST'])

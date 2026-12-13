@@ -13,6 +13,7 @@ mqtt_client = None  # Will be set by main
 mqtt_connected = False  # Will be set by main
 config_dict = {}  # Will be set by main
 user_warning_until = {}  # user -> datetime when warning expires
+warning_timers = {}  # (user, ps5_id) -> Timer
 
 
 def set_dependencies(tm, mqtt, mqtt_conn, cfg):
@@ -61,61 +62,60 @@ def has_shutdown_today(user: str) -> bool:
 
 
 def apply_shutdown_policy(user: str, ps5_id: str, reason: str, immediate: bool = False):
-    """Apply shutdown policy: first time = warning, subsequent = immediate
-    
-    Args:
-        user: Username
-        ps5_id: PS5 device ID
-        reason: Reason for shutdown
-        immediate: If True, skip warning and enforce standby immediately (e.g., for 0-minute days)
-    """
-    # If immediate shutdown requested (e.g., 0-minute day), skip warning
+    """Respect the auto-shutdown toggle and warn only until the actual deadline."""
+    if not time_manager or not time_manager.auto_shutdown_enabled():
+        return
     if immediate:
-        logger.info(f"Immediate shutdown requested for {user} (reason: {reason}) - enforcing standby now")
         enforce_standby(ps5_id, user, reason)
         return
-    
-    if has_shutdown_today(user):
-        logger.info(f"User {user} already had shutdown today - enforcing immediate standby")
-        enforce_standby(ps5_id, user, reason)
-    else:
-        logger.info(f"First shutdown of day for {user} - starting warning sequence")
-        start_shutdown_warning(user, ps5_id)
+    delay_seconds = None
+    if reason.startswith('limit'):
+        limit = time_manager.get_user_limit_for_today(user)
+        if limit is None:
+            return
+        remaining = limit - time_manager.get_user_time_today(user, rounded=False)
+        if remaining <= 0:
+            enforce_standby(ps5_id, user, reason)
+            return
+        delay_seconds = remaining * 60
+    start_shutdown_warning(user, ps5_id, delay_seconds, reason)
 
 
-def start_shutdown_warning(user: str, ps5_id: str):
-    """Start warning sequence before standby (duration from config)"""
-    if not mqtt_client:
-        logger.error("MQTT client not initialized")
+def start_shutdown_warning(user: str, ps5_id: str, delay_seconds=None, reason='time_limit'):
+    """Schedule one warning per player/console, and recheck policy at expiry."""
+    if not mqtt_client or not time_manager.auto_shutdown_enabled():
         return
-    
-    # Get warning duration from database, fallback to config (default to 1 minute / 60 seconds)
-    warning_from_db = time_manager.get_global_setting('warning_before_shutdown_minutes')
-    if warning_from_db is not None:
-        warning_minutes = int(warning_from_db)
-    else:
-        warning_minutes = config_dict.get('warning_before_shutdown_minutes', 1)
-    warning_seconds = warning_minutes * 60
-    
-    global user_warning_until
-    warning_end = datetime.now() + timedelta(seconds=warning_seconds)
+    key = (user, ps5_id)
+    if key in warning_timers:
+        return
+    if delay_seconds is None:
+        delay_seconds = int(time_manager.get_global_setting(
+            'warning_before_shutdown_minutes',
+            config_dict.get('warning_before_shutdown_minutes', 1))) * 60
+    warning_end = datetime.now() + timedelta(seconds=delay_seconds)
     user_warning_until[user] = warning_end
-    
-    # Publish warning sensor state (matching format used in publish_user_sensors)
-    try:
-        topic = f"ps5_time_management/{user}/warning"
-        mqtt_client.publish(topic, "ON", retain=True)
-        logger.info(f"Published shutdown warning ON for {user}")
-    except Exception as e:
-        logger.error(f"Failed to publish warning sensor: {e}")
-    
-    # Schedule standby after warning period
+    mqtt_client.publish(f"ps5_time_management/{user}/warning", "ON", retain=True)
+
     def standby_after_delay():
-        enforce_standby(ps5_id, user, 'time_limit')
-    
-    timer = Timer(warning_seconds, standby_after_delay)
+        warning_timers.pop(key, None)
+        user_warning_until.pop(user, None)
+        mqtt_client.publish(f"ps5_time_management/{user}/warning", "OFF", retain=True)
+        # A player may leave, a parent may extend the limit, or disable shutdown.
+        if not time_manager.auto_shutdown_enabled():
+            return
+        if not any(s['user'] == user and s.get('ps5_id') == ps5_id
+                   for s in list(time_manager.active_sessions.values())):
+            return
+        still_blocked = (not time_manager.get_user_access(user) if reason == 'access_disabled'
+                         else time_manager.check_limit_exceeded(user))
+        if still_blocked:
+            enforce_standby(ps5_id, user, reason)
+
+    timer = Timer(delay_seconds, standby_after_delay)
+    timer.daemon = True
+    warning_timers[key] = timer
     timer.start()
-    logger.info(f"Started {warning_minutes}-minute shutdown warning for {user}, PS5 will go to standby at {warning_end}")
+    logger.info(f"Started shutdown warning for {user}; deadline {warning_end}")
 
 
 def enforce_standby(ps5_id: str, user: str | None = None, reason: str = 'manual_or_policy'):
@@ -129,6 +129,13 @@ def enforce_standby(ps5_id: str, user: str | None = None, reason: str = 'manual_
         return
     
     global user_warning_until
+    # Retire other pending callbacks for this console after enforcing a limit.
+    for key, timer in list(warning_timers.items()):
+        if key[1] == ps5_id:
+            timer.cancel()
+            warning_timers.pop(key, None)
+            user_warning_until.pop(key[0], None)
+            mqtt_client.publish(f"ps5_time_management/{key[0]}/warning", "OFF", retain=True)
     if user:
         # Clear warning sensor (matching format used in publish_user_sensors)
         user_warning_until.pop(user, None)
