@@ -10,6 +10,7 @@
   duplicate warning timers. Check current settings and player activity before an
   outstanding warning can issue standby. Zero-minute days enforce immediately.
 - Ignore non-device MQTT topics before parsing JSON, and reduce routine message logging.
+- Supply an explicit Home Assistant base image for local builds.
 
 Existing allowances and statistics are preserved. Previously unrecorded playtime
 cannot be reconstructed by this update. Limit checks run every minute; warning timers
