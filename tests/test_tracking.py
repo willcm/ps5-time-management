@@ -38,13 +38,19 @@ class TrackingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         Clock.current = datetime(2026, 12, 13, 12)
-        for module in ['models.time_manager', 'models.session_ledger', 'mqtt.handler', 'shutdown.manager', 'routes.api']:
+        for module in ['models.time_manager', 'models.session_ledger', 'models.account_health', 'models.shutdown_ledger', 'models.shared_play', 'notifications.limits', 'mqtt.handler', 'shutdown.manager', 'routes.api']:
             p = patch(module + '.datetime', Clock)
             p.start()
             self.addCleanup(p.stop)
         p = patch('shutdown.manager.Timer', FakeTimer)
         p.start()
         self.addCleanup(p.stop)
+        # These accounting tests assume successful account polls; the health suite
+        # exercises real discovery, health loss and recovery through MQTT.
+        if getattr(self, 'assume_healthy_accounts', True):
+            p = patch('models.account_health.AccountHealth.can_track', return_value=True)
+            p.start()
+            self.addCleanup(p.stop)
         self.tm = PS5TimeManager(str(Path(self.tmp.name) / 'test.db'))
         self.tm.set_global_setting('default_daily_limit_minutes', 120)
         self.tm.set_global_setting('warning_before_shutdown_minutes', 10)
@@ -52,7 +58,6 @@ class TrackingTests(unittest.TestCase):
         self.mqtt.publish.return_value.rc = 0
         shutdown.warning_timers.clear()
         shutdown.user_warning_until.clear()
-        shutdown.last_standby_request.clear()
         shutdown.set_dependencies(self.tm, self.mqtt, True, {})
         handler.set_dependencies(self.tm, self.mqtt, False, {}, set(), {}, None,
                                  shutdown.apply_shutdown_policy,
@@ -151,11 +156,12 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(self.tm.get_user_limit_for_today('Eddie'), 90)
         self.assertEqual(self.tm.get_user_limit_for_today('Thomas'), 45)
 
-    def test_zero_limit_enforces_on_late_join(self):
+    def test_zero_limit_late_join_does_not_interrupt_eligible_player(self):
         self.update(['Eddie'])
         self.tm.set_user_weekly_limits('Thomas', {'sunday': 0})
         self.update(['Eddie', 'Thomas'])
-        self.assertEqual(len(self.commands()), 1)
+        self.play_for(40)
+        self.assertEqual(len(self.commands()), 0)
 
     def test_disabled_shutdown_still_tracks_without_commands(self):
         self.tm.set_global_setting('enable_auto_shutdown', False)

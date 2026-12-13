@@ -38,6 +38,12 @@
               </button>
             </span>
           </h2>
+          <p id="shutdown-status" class="hidden mt-3 text-sm" role="status" aria-live="polite"></p>
+          <div id="account-health" class="mt-3 text-sm text-muted-foreground" aria-live="polite"></div>
+          <details class="mt-3 text-sm text-muted-foreground">
+            <summary>Recent standby requests</summary>
+            <ul id="shutdown-history" class="mt-2 space-y-2"></ul>
+          </details>
         </div>
         <div class="flex items-center gap-4" style="margin-top: 2rem;">
           <img id="game-cover" class="hidden h-16 w-16 rounded-lg object-cover bg-muted" alt="Game" />
@@ -70,8 +76,8 @@
       if (!power) return 'PS5 is Off';
       power = String(power).toUpperCase();
       if (power === 'AWAKE') return 'PS5 is On';
-      // All other states (STANDBY, UNKNOWN, offline) = Off
-      return 'PS5 is Off';
+      if (power === 'STANDBY') return 'PS5 is in rest mode';
+      return 'PS5 status unavailable';
     }
     
     let currentPs5Id = null;
@@ -89,6 +95,21 @@
         currentPs5Id = s && s.ps5_id;
         badge.className = 'font-medium text-xs px-2.5 py-0.5 rounded-full ' + badgeFor(power);
         badge.textContent = s.tracking_available === false ? 'Tracking paused — waiting for updates' : statusText(power);
+        const outcome = s.shutdown;
+        const shutdownStatus = document.getElementById('shutdown-status');
+        shutdownStatus.textContent = outcome ? shutdownText(outcome) : '';
+        shutdownStatus.classList.toggle('hidden', !outcome);
+        shutdownStatus.classList.toggle('text-destructive', outcome?.status === 'failed');
+        standbyToggle.disabled = outcome?.status === 'requested';
+        standbyToggle.setAttribute('aria-label', 'Request PS5 rest mode');
+        const health = document.getElementById('account-health');
+        health.replaceChildren();
+        Object.entries(s.account_health || {}).forEach(([user, account]) => {
+          const line = document.createElement('p');
+          line.textContent = user + ': ' + account.message +
+            (s.paused_players?.includes(user) ? ' — time tracking and automatic shutdown paused' : '');
+          health.appendChild(line);
+        });
         
         // Show standby toggle if PS5 is awake - blue when awake
         if (power === 'AWAKE' && currentPs5Id) {
@@ -122,6 +143,30 @@
           gameLine.classList.add('hidden'); cover.classList.add('hidden');
         }
       } catch(e){ /* ignore */ }
+    }
+
+    function shutdownText(event) {
+      const labels = {requested: 'Rest mode requested — waiting for console confirmation',
+        confirmed: 'Rest mode confirmed by console feedback', failed: 'Rest mode failed or unconfirmed',
+        unknown: 'Older request — outcome was not recorded'};
+      return (labels[event.status] || 'Unknown outcome') +
+        (event.status === 'failed' && event.detail ? ': ' + event.detail : '');
+    }
+
+    async function fetchShutdownHistory() {
+      try {
+        const response = await fetch('./api/shutdown_events');
+        const data = await response.json();
+        const list = document.getElementById('shutdown-history');
+        list.replaceChildren();
+        (data.events || []).slice(0, 5).forEach(event => {
+          const item = document.createElement('li');
+          item.textContent = event.created_at.replace('T', ' ') + ' · ' +
+            (event.user || 'Manual request') + ' · ' + shutdownText(event);
+          list.appendChild(item);
+        });
+        if (!list.children.length) list.textContent = 'No standby requests recorded';
+      } catch(e) { /* Preserve the last rendered history on a network failure. */ }
     }
 
     function icon(name){
@@ -288,14 +333,11 @@
           body: JSON.stringify({ps5_id: currentPs5Id})
         });
         const result = await response.json();
-        if (result.success) {
-          // Update toggle state - turn grey (off) after sending standby
-          const toggle = document.getElementById('standby-toggle');
-          toggle.classList.remove('active');
-          toggle.setAttribute('aria-checked', 'false');
-        } else {
+        if (!result.success) {
           alert('Failed to send standby command: ' + (result.error || 'Unknown error'));
         }
+        await fetchStatus();
+        await fetchShutdownHistory();
       } catch(e) {
         alert('Error sending standby command: ' + e.message);
       }
@@ -303,11 +345,13 @@
 
     // Initialize on page load
     fetchStatus();
+    fetchShutdownHistory();
     loadUsers();
     
     // Auto-refresh status every 5 seconds (console status, game info, etc.)
     setInterval(() => {
       fetchStatus();
+      fetchShutdownHistory();
     }, 5000);
     
     // Auto-refresh user stats every 5 seconds to update time remaining and session data

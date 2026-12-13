@@ -3,11 +3,13 @@ import os
 import json
 import sqlite3
 import logging
-from flask import jsonify, request, render_template
+from flask import jsonify, request, render_template, session
+import secrets
 from datetime import datetime, timedelta
 from models.session_ledger import PRESENCE_TIMEOUT_SECONDS
 from shutdown.manager import enforce_standby
-import shutdown.manager as shutdown_manager
+from notifications.home_assistant import list_targets, send_notification, NotificationError, TARGET_PATTERN
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,8 @@ def register_routes(flask_app, tm, discovered, mqtt_conn, mqtt_cli, publish_func
     global publish_user_sensors_func, update_user_sensor_states_func, latest_device_status, debug_user_name
     global config
     app = flask_app
+    if not app.secret_key:
+        app.secret_key = secrets.token_hex(32)
     time_manager = tm
     discovered_users = discovered
     mqtt_connected = mqtt_conn
@@ -86,12 +90,22 @@ def register_status_routes():
             last_update = latest_device_status.get('last_update')
             fresh = bool(last_update and 0 <= (datetime.now() - datetime.fromisoformat(last_update)).total_seconds()
                          < PRESENCE_TIMEOUT_SECONDS)
+            with time_manager.session_lock:
+                time_manager.shutdowns.expire()
+                accounts = {user: time_manager.account_health.status(user)
+                            for user in sorted(set(time_manager.load_users()) | set(discovered_users))}
+                reported_players = (latest_device_status.get('players') or []) if fresh else []
+                players = [user for user in reported_players if time_manager.account_health.can_track(user)]
+                shutdown = time_manager.shutdowns.latest(latest_device_status.get('ps5_id'))
             status = {
                 'tracking_available': fresh,
                 'power': latest_device_status.get('power'),
                 'device_status': latest_device_status.get('device_status'),
                 'activity': latest_device_status.get('activity'),
-                'players': (latest_device_status.get('players') or []) if fresh else [],
+                'players': players,
+                'paused_players': [user for user in reported_players if user not in players],
+                'account_health': accounts,
+                'shutdown': shutdown,
                 'title': {
                     'id': latest_device_status.get('title_id'),
                     'name': latest_device_status.get('title_name'),
@@ -526,17 +540,9 @@ def register_mqtt_routes():
     def api_shutdown_events():
         """Return recent shutdown events (last 50)."""
         try:
-            conn = sqlite3.connect(time_manager.db_path)
-            c = conn.cursor()
-            c.execute('''SELECT user, ps5_id, reason, mode, created_at
-                         FROM shutdown_events
-                         ORDER BY created_at DESC
-                         LIMIT 50''')
-            rows = [
-                { 'user': r[0], 'ps5_id': r[1], 'reason': r[2], 'mode': r[3], 'created_at': r[4] }
-                for r in c.fetchall()
-            ]
-            conn.close()
+            with time_manager.session_lock:
+                time_manager.shutdowns.expire()
+                rows = time_manager.shutdowns.events()
             return jsonify({'events': rows})
         except Exception as e:
             return jsonify({'error': str(e)}), 500
@@ -544,12 +550,10 @@ def register_mqtt_routes():
     @app.route('/api/standby', methods=['POST'])
     def api_standby():
         """Send standby command to PS5"""
-        # Check MQTT connection using shutdown manager's connection status (which is updated on connect)
-        if not shutdown_manager.mqtt_connected or shutdown_manager.mqtt_client is None:
-            return jsonify({'success': False, 'error': 'MQTT not connected'}), 503
-        
         try:
             data = request.get_json(force=True) or {}
+            if not isinstance(data, dict):
+                return jsonify({'success': False, 'error': 'Expected a JSON object'}), 400
             ps5_id = data.get('ps5_id')
             
             # Validate ps5_id
@@ -558,14 +562,14 @@ def register_mqtt_routes():
             
             # Ensure ps5_id is a string and not empty
             ps5_id = str(ps5_id).strip()
-            if not ps5_id:
-                return jsonify({'success': False, 'error': 'ps5_id cannot be empty'}), 400
+            if not re.fullmatch(r'[A-Za-z0-9_-]+', ps5_id):
+                return jsonify({'success': False, 'error': 'Invalid PS5 ID'}), 400
             
             # Call enforce_standby with manual reason
             # Note: enforce_standby will also check MQTT connection status internally
-            enforce_standby(ps5_id, user=None, reason='manual')
-            
-            return jsonify({'success': True, 'message': f'Standby command sent to PS5 {ps5_id}'})
+            result = enforce_standby(ps5_id, user=None, reason='manual')
+            status_code = result.pop('http_status', 500)
+            return jsonify(result), status_code
         except Exception as e:
             logger.error(f"Error sending standby command: {e}", exc_info=True)
             return jsonify({'success': False, 'error': str(e)}), 500
@@ -602,9 +606,35 @@ def register_admin_routes():
         admin_pin = config.get('admin_pin', '0000')
         
         if submitted_pin == admin_pin:
+            session['admin_verified'] = True
             return jsonify({'success': True, 'message': 'PIN verified'})
         else:
+            session.pop('admin_verified', None)
             return jsonify({'success': False, 'message': 'Invalid PIN'}), 401
+
+    @app.route('/api/admin/notification-targets', methods=['GET'])
+    def notification_targets():
+        if not session.get('admin_verified'):
+            return jsonify({'error': 'Enter the admin PIN first'}), 401
+        try:
+            return jsonify({'targets': list_targets()})
+        except NotificationError as exc:
+            return jsonify({'error': str(exc)}), 503
+
+    @app.route('/api/admin/notification-test', methods=['POST'])
+    def notification_test():
+        if not session.get('admin_verified'):
+            return jsonify({'error': 'Enter the admin PIN first'}), 401
+        target = time_manager.get_global_setting('notification_target', '')
+        if not target:
+            return jsonify({'error': 'Save a notification device first'}), 400
+        try:
+            send_notification(target, 'PS5 notification test',
+                'PS5 time-limit notifications are connected. When a player runs out, '
+                'you will see who can continue and how much time they have left.', 'ps5-notification-test')
+            return jsonify({'status': 'success', 'message': 'Home Assistant accepted the test notification'})
+        except NotificationError as exc:
+            return jsonify({'error': str(exc)}), 503
     
     @app.route('/api/admin/users', methods=['GET'])
     def get_admin_users():
@@ -691,22 +721,44 @@ def register_admin_routes():
         return jsonify({
             'default_daily_limit_minutes': default_daily_limit,
             'warning_before_shutdown_minutes': warning_minutes,
-            'enable_auto_shutdown': enable_auto_shutdown
+            'enable_auto_shutdown': enable_auto_shutdown,
+            'notification_target': time_manager.get_global_setting('notification_target', ''),
+            'last_limit_notification': time_manager.limit_notifications.latest(),
+            'shared_play_policy': 'any_active_player_with_time'
         })
     
     @app.route('/api/admin/settings', methods=['POST'])
     def set_global_settings():
         """Set global settings"""
-        data = request.json
-        
-        if 'default_daily_limit_minutes' in data:
-            time_manager.set_global_setting('default_daily_limit_minutes', int(data['default_daily_limit_minutes']))
-        
-        if 'warning_before_shutdown_minutes' in data:
-            time_manager.set_global_setting('warning_before_shutdown_minutes', int(data['warning_before_shutdown_minutes']))
-        
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Settings must be an object'}), 400
+        validated = {}
+        for key in ('default_daily_limit_minutes', 'warning_before_shutdown_minutes'):
+            if key in data:
+                if type(data[key]) is not int or data[key] < 0:
+                    return jsonify({'error': f'{key} must be a non-negative whole number'}), 400
+                validated[key] = data[key]
         if 'enable_auto_shutdown' in data:
-            time_manager.set_global_setting('enable_auto_shutdown', bool(data['enable_auto_shutdown']))
-        
+            if type(data['enable_auto_shutdown']) is not bool:
+                return jsonify({'error': 'Auto shutdown must be true or false'}), 400
+            validated['enable_auto_shutdown'] = data['enable_auto_shutdown']
+        if 'notification_target' in data:
+            if not session.get('admin_verified'):
+                return jsonify({'error': 'Enter the admin PIN first'}), 401
+            target = data['notification_target']
+            if not isinstance(target, str) or (target and not TARGET_PATTERN.fullmatch(target)):
+                return jsonify({'error': 'Select a mobile notification device or Off'}), 400
+            if target and target != time_manager.get_global_setting('notification_target', ''):
+                try:
+                    if target not in {item['id'] for item in list_targets()}:
+                        return jsonify({'error': 'That notification device is no longer available'}), 400
+                except NotificationError as exc:
+                    return jsonify({'error': str(exc)}), 503
+            validated['notification_target'] = target
+        with sqlite3.connect(time_manager.db_path) as conn:
+            conn.executemany('''INSERT INTO global_settings (key,value) VALUES (?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
+                [(key, str(value)) for key, value in validated.items()])
         return jsonify({'status': 'success'})
 

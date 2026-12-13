@@ -7,13 +7,14 @@ logger = logging.getLogger(__name__)
 
 def get_mqtt_config(config=None):
     """Get MQTT configuration from Home Assistant or manual config"""
+    mqtt_config = (config or {}).get('mqtt', {})
     # Check for Home Assistant MQTT service configuration
     ha_mqtt_config = {
         'host': os.environ.get('MQTT_HOST'),
         'port': int(os.environ.get('MQTT_PORT', 1883)) if os.environ.get('MQTT_PORT') else 1883,
         'user': os.environ.get('MQTT_USERNAME'),
         'password': os.environ.get('MQTT_PASSWORD'),
-        'discovery_topic': os.environ.get('DISCOVERY_TOPIC', 'homeassistant')
+        'discovery_topic': mqtt_config.get('discovery_topic') or os.environ.get('DISCOVERY_TOPIC', 'homeassistant')
     }
     
     # If Home Assistant provided MQTT config, use it

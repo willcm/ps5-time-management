@@ -7,6 +7,9 @@ from datetime import datetime, timedelta
 from urllib.request import Request, urlopen
 from threading import RLock
 from models.session_ledger import SessionLedger
+from models.account_health import AccountHealth
+from models.shutdown_ledger import ShutdownLedger
+from notifications.limits import LimitNotifications
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,9 @@ class PS5TimeManager(SessionLedger):
         self.session_lock = RLock()
         self.active_sessions = {}
         self.init_database()
+        self.account_health = AccountHealth(db_path, self.config.get('mqtt_topic_prefix', 'ps5-mqtt'), self.session_lock)
+        self.shutdowns = ShutdownLedger(db_path)
+        self.limit_notifications = LimitNotifications(self)
         self.recover_interrupted_sessions()
         self.user_limits = {}
         self.timer_thread = None

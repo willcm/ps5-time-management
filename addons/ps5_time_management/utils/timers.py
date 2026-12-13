@@ -7,7 +7,10 @@ logger = logging.getLogger(__name__)
 
 def check_timers_once(time_manager, config, apply_shutdown_policy_func):
     with time_manager.session_lock:
+        time_manager.shutdowns.expire()
         time_manager.expire_sessions()
+        for ps5_id in {s['ps5_id'] for s in time_manager.active_sessions.values()}:
+            time_manager.limit_notifications.observe(ps5_id)
         _check_confirmed_players(time_manager, config, apply_shutdown_policy_func)
 
 

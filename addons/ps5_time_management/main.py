@@ -26,8 +26,6 @@ from config.mqtt_config import get_mqtt_config as _get_mqtt_config_from_module
 
 # Import from shutdown module
 from shutdown.manager import (
-    log_shutdown_event,
-    has_shutdown_today,
     apply_shutdown_policy,
     start_shutdown_warning,
     enforce_standby,
@@ -162,6 +160,8 @@ def on_connect(client, userdata, flags, reason_code, properties):
         subscribe_topic = f"{topic_prefix}/#"
         logger.info(f"Subscribing to MQTT topic: {subscribe_topic} (QoS 1)")
         client.subscribe(subscribe_topic, qos=1)
+        discovery = config.get('_discovery_topic', config.get('mqtt', {}).get('discovery_topic', 'homeassistant'))
+        client.subscribe(f'{discovery}/binary_sensor/+/+/config', qos=1)
         
         logger.info(f"Subscribed to MQTT topics with prefix: {topic_prefix}")
         # Publish discovery for all known users now that we're connected
@@ -186,22 +186,39 @@ def on_connect(client, userdata, flags, reason_code, properties):
         logger.error(f"Failed to connect to MQTT broker with code {reason_code}")
 
 def on_message(client, userdata, msg):
-    """Accept only fresh, complete device updates; ignore broker replays."""
-    if msg.retain or getattr(msg, 'dup', False):
-        return
-    prefix = config.get('mqtt_topic_prefix', 'ps5-mqtt') + '/'
-    if not msg.topic.startswith(prefix):
-        return
-    ps5_id = msg.topic[len(prefix):]
-    if not ps5_id or '/' in ps5_id:
-        return
+    """Route identity metadata, account health, and fresh console evidence separately."""
     try:
-        data = json.loads(msg.payload.decode('utf-8'))
+        if not time_manager:
+            return
+        text = msg.payload.decode('utf-8')
+        discovery = config.get('_discovery_topic', config.get('mqtt', {}).get('discovery_topic', 'homeassistant'))
+        if msg.topic.startswith(discovery + '/binary_sensor/') and msg.topic.endswith('/config'):
+            with time_manager.session_lock:
+                time_manager.account_health.discover(json.loads(text))
+                time_manager.expire_sessions()
+            return
+        prefix = config.get('mqtt_topic_prefix', 'ps5-mqtt').rstrip('/') + '/'
+        if not msg.topic.startswith(prefix):
+            return
+        if msg.topic.startswith(prefix + 'account/'):
+            payload = text if msg.topic.endswith('/availability') else json.loads(text)
+            with time_manager.session_lock:
+                # Settle an expired interval before a late healthy poll can revive it.
+                time_manager.expire_sessions()
+                time_manager.account_health.receive(msg.topic, payload, msg.retain, getattr(msg, 'dup', False))
+                time_manager.expire_sessions()
+            return
+        if msg.retain or getattr(msg, 'dup', False):
+            return
+        ps5_id = msg.topic[len(prefix):]
+        if not ps5_id or '/' in ps5_id:
+            return
+        data = json.loads(text)
         handle_device_update(ps5_id, data)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        logger.warning('Invalid device JSON on topic %s', msg.topic)
+        logger.warning('Invalid MQTT payload on topic %s', msg.topic)
     except Exception:
-        logger.exception('Could not process device update for %s', ps5_id)
+        logger.exception('Could not process MQTT topic %s', msg.topic)
 
 
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
@@ -209,7 +226,13 @@ def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
     global mqtt_connected
     mqtt_connected = False
     if time_manager:
-        time_manager.pause_tracking()
+        with time_manager.session_lock:
+            time_manager.account_health.disconnect()
+            time_manager.pause_tracking()
+            try:
+                time_manager.shutdowns.disconnect()
+            except sqlite3.Error:
+                logger.exception('Could not persist interrupted shutdown requests')
     set_shutdown_dependencies(time_manager, mqtt_client, False, config)
     set_handler_dependencies(time_manager, mqtt_client, False, config, discovered_users,
                             latest_device_status, debug_user_name, apply_shutdown_policy,
@@ -305,6 +328,7 @@ def main():
     # Initialize time manager
     db_path = config.get('database_path', '/data/ps5_time_management.db')
     time_manager = PS5TimeManager(db_path, config)
+    time_manager.limit_notifications.start()
     
     # Register all Flask routes now that time_manager is initialized
     register_all_routes()
@@ -324,6 +348,7 @@ def main():
     
     # Get MQTT configuration (automatic or manual)
     mqtt_config = get_mqtt_config()
+    config['_discovery_topic'] = mqtt_config.get('discovery_topic', 'homeassistant')
     
     logger.info(f"MQTT Configuration: {mqtt_config['host']}:{mqtt_config['port']}")
     

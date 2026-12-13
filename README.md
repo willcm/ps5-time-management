@@ -2,7 +2,47 @@
 
 [![Open your Home Assistant instance and show the add-on repository.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fwillcm%2Fps5-time-management)
 
-A comprehensive Home Assistant add-on for tracking and managing PlayStation 5 playtime with advanced parental controls and time limits.
+Track PlayStation 5 playtime, manage daily limits and send mobile notifications
+from Home Assistant. All playtime settings are managed here; a separate Sony
+playtime schedule is not required.
+
+## Shared play
+
+Version **1.0.7** keeps the PS5 on while any active player who is allowed to play
+still has time remaining.
+
+| Situation | What happens |
+| --- | --- |
+| One active player has 0 minutes; another has 27 minutes | The PS5 stays on. A notification identifies the player who ran out and the other player's remaining time. |
+| Every active player has exhausted their allowance or has access disabled | Automatic standby is requested, if enabled. |
+| A player with unused time is offline | Their unused balance does not keep the console on for someone else. |
+
+The app cannot log out individual players. When someone runs out while another
+player can continue, the expired player needs to stop playing. Time continues to
+be recorded if they keep playing.
+
+The tracker allows 30 seconds to discover players at the start of a session and
+tolerates brief missing-player reports within the same window. Warning callbacks
+also recheck everyone's allowance before requesting standby. Manual standby is
+an explicit override.
+
+### Set up expiry notifications
+
+1. Open **Admin** and enter your PIN.
+2. Under **Global Settings → Time-limit notification device**, select a device
+   registered with the Home Assistant companion app.
+3. Select **Save Settings**, then **Send Test Notification**.
+
+Choose **Off** to disable expiry notifications. Alerts include the other active
+players' remaining time and still work when automatic standby is disabled.
+Repeated player updates and tracker restarts do not repeat the same daily
+allowance alert; a larger allowance can generate another alert when it expires.
+Failed sends are attempted at most three times. A successful test means Home
+Assistant accepted the notification; check the selected device for receipt.
+
+No extra Home Assistant automation or Sony playtime configuration is needed for
+these expiry alerts. The add-on uses Home Assistant's internal API permission;
+you do not need to supply a long-lived access token.
 
 ## Support This Project
 
@@ -27,16 +67,16 @@ Your support helps keep the coffee flowing and the code improving!
 ### Time Limits & Controls
 - **Per-day limits** - Set different time limits for each day of the week (Monday-Sunday)
 - **Configurable daily limits** per user with flexible scheduling
-- **Automatic PS5 shutdown** when limits are reached
+- **Shared-play-aware standby** only when no active player has time left
 - **Configurable shutdown warnings** before time expires
-- **Immediate shutdown** for 0-minute days
+- **Zero-minute days** enforced after a short player-discovery check, while protecting eligible co-players
 - **Real-time limit enforcement**
 
 ### Parental Controls
-- **PIN-protected admin area** - Secure admin interface with 4-digit PIN
+- **Admin PIN** - 4-digit PIN entry for the admin interface and notification controls
 - **User-based restrictions** with per-day scheduling
 - **Usage reports** for parents
-- **Notifications** for limit warnings and violations
+- **Mobile notifications** with an Admin device selector, Off and test controls; expiry alerts include other active players' remaining time
 - **Flexible weekly scheduling** - Different limits for each day of the week
 - **Global settings management** - Configure default limits and warning times from admin UI
 
@@ -44,13 +84,21 @@ Your support helps keep the coffee flowing and the code improving!
 - Comprehensive playtime reports
 - Game-by-game statistics
 - Historical data tracking
-- Email/text notifications (configurable)
+- Home Assistant companion-app notifications (configurable)
 
 ## Requirements
 
 - Home Assistant (2023.1.0 or later)
-- The [ps5-mqtt](https://github.com/FunkeyFlo/ps5-mqtt) add-on installed and configured
+- The [ps5-mqtt](https://github.com/FunkeyFlo/ps5-mqtt) add-on version 1.9.0 or later
+  installed and configured (1.9.5 recommended for standby reliability fixes)
 - MQTT broker (Mosquitto add-on recommended)
+
+The tracker requires fresh PSN account health as well as console player updates
+before charging time or enforcing a limit. Unavailable or stale accounts pause
+individually, without billing the gap after recovery. Standby requests now show
+requested, confirmed or failed/unconfirmed, with recent history in the UI.
+Confirmation requires fresh console feedback, not just a successful MQTT publish.
+See [account health and standby details](addons/ps5_time_management/README.md#account-health-and-standby-outcomes-105).
 
 ## Installation
 
@@ -87,8 +135,9 @@ The add-on includes a comprehensive web interface and admin area:
 - **Access**: Click "Admin" link in the top-right of the web interface
 - **PIN Protection**: 4-digit PIN (configured in add-on settings, default: 0000)
 - **Per-day limits**: Set different time limits for each day of the week (0 minutes = no play)
-- **Global settings**: Configure default daily limit and shutdown warning time
-- **Enable/disable auto shutdown**: Toggle automatic PS5 shutdown feature
+- **Global settings**: Configure the default daily limit and each player's time-limit warning
+- **Enable/disable auto shutdown**: Request standby only when no active player can continue
+- **Time-limit notification device**: Select a companion-app device or Off; save and send a test notification
 - **Clear all stats**: Reset all user statistics
 
 ### Home Assistant Configuration
@@ -113,7 +162,9 @@ The add-on includes a comprehensive web interface and admin area:
 }
 ```
 
-**Note**: `default_daily_limit_minutes` and `warning_before_shutdown_minutes` are now managed via the Admin UI on the web interface. These settings are stored in the database and can be changed without restarting the add-on.
+**Note**: `default_daily_limit_minutes`, `warning_before_shutdown_minutes`,
+`enable_auto_shutdown` and `notification_target` are managed in Admin. Settings
+are stored in the database and can be changed without restarting the add-on.
 
 **Manual MQTT Configuration (Optional):**
 ```json
@@ -150,8 +201,10 @@ The add-on includes a comprehensive web interface and admin area:
    - Click **Save Changes** (button appears when changes are made)
 5. Configure global settings:
    - **Default Daily Time Limit**: Used when no per-day limit is set
-   - **Shutdown Warning Time**: Minutes before shutdown when warning appears
-   - **Enable Auto Shutdown**: Toggle automatic PS5 shutdown
+   - **Time Limit Warning**: Minutes before each player's allowance expires
+   - **Enable Auto Shutdown**: Request standby when no active player can continue
+   - **Time-limit notification device**: Select a companion-app device or Off,
+     save, then use **Send Test Notification**
 
 **Using the API:**
 ```bash
@@ -199,13 +252,20 @@ The add-on provides a REST API for integration:
 - `GET /api/notifications/<user>` - Get notifications for user
 - `GET /api/report/<user>` - Generate comprehensive report
 
-**Admin Endpoints (PIN protected):**
+**Admin Endpoints:**
 - `POST /api/admin/verify-pin` - Verify admin PIN
 - `GET /api/admin/users` - Get list of discovered users (sorted)
 - `GET /api/admin/limits/<user>` - Get per-day limits for a user
 - `POST /api/admin/limits/<user>` - Set per-day limits for a user
 - `GET /api/admin/settings` - Get global settings
 - `POST /api/admin/settings` - Update global settings
+- `GET /api/admin/notification-targets` - List available companion-app notification devices
+- `POST /api/admin/notification-test` - Send a labelled test to the saved device
+
+Notification-device discovery, changes to `notification_target` and test sending
+require the session cookie established by a successful `POST /api/admin/verify-pin`.
+Set `notification_target` to the returned `notify.mobile_app_*` identifier, or an
+empty string for Off.
 
 ### Home Assistant Integration
 
@@ -259,7 +319,7 @@ entities:
 
 ### Example Automations
 
-#### Warn Before Shutdown
+#### Warn Before a Player's Time Expires
 
 ```yaml
 automation:
@@ -292,25 +352,10 @@ automation:
         message: "Only {{ states('sensor.ps5_john_time_remaining') }} minutes remaining!"
 ```
 
-#### Auto-Shutdown When Limit Reached
-
-```yaml
-automation:
-  - alias: "PS5 Time Limit Reached"
-    trigger:
-      platform: numeric_state
-      entity_id: sensor.ps5_john_time_remaining
-      below: 1
-    condition:
-      condition: template
-      value_template: "{{ states('sensor.ps5_john_session_active') == 'ON' }}"
-    action:
-      service: notify.mobile_app
-      data:
-        message: "PS5 time limit reached - shutdown triggered"
-```
-
-**Note:** The add-on automatically handles shutdowns when limits are reached (if auto-shutdown is enabled). This automation is for notifications only.
+Expiry alerts are built in: use the Admin notification-device setting instead of
+adding another time-limit notification automation. A player's warning or expiry
+does not necessarily mean the console will enter standby, because someone else
+may still have time remaining.
 
 ## Troubleshooting
 
@@ -335,9 +380,18 @@ automation:
 
 ### Auto-shutdown not working
 - Enable `enable_auto_shutdown` in the Admin UI (Settings → Enable Auto Shutdown of PS5)
+- Check whether another active player still has time: the console intentionally stays on for them
+- Allow the initial 30-second player-discovery window to finish
 - Verify MQTT publish permissions
 - Check that PS5 is controllable via MQTT
 - Check logs for shutdown policy messages
+
+### Expiry notification not arriving
+- Select a device in **Admin → Time-limit notification device**, then save
+- Use **Send Test Notification** and check the delivery feedback
+- Confirm the selected device is connected through the Home Assistant companion app
+- Check the last limit-alert status in Admin; a failed send does not interrupt time tracking
+- Phone notification permissions and connectivity determine whether an accepted send is displayed
 
 ### Admin PIN not working
 - Default PIN is `0000` - change it in add-on configuration

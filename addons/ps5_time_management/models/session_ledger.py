@@ -25,6 +25,8 @@ class SessionLedger:
 
     @locked
     def start_session(self, user, game, ps5_id):
+        if not self.account_health.can_track(user):
+            return False
         if any(s['user'] == user and s['ps5_id'] == ps5_id
                for s in self.active_sessions.values()):
             return False
@@ -43,6 +45,9 @@ class SessionLedger:
     @locked
     def confirm_session(self, session_id, game):
         session = self.active_sessions[session_id]
+        if not self.account_health.can_track(session['user']):
+            self.end_session(session_id, ended_normally=False)
+            return False
         now = datetime.now()
         gap = (now - session['last_seen_at']).total_seconds()
         if gap < 0:
@@ -129,7 +134,9 @@ class SessionLedger:
     def expire_sessions(self):
         now = datetime.now()
         for session_id, session in list(self.active_sessions.items()):
-            if (now - session['last_seen_at']).total_seconds() >= PRESENCE_TIMEOUT_SECONDS:
+            if (not self.account_health.can_track(session['user']) or
+                    (now - session['last_seen_at']).total_seconds() >= PRESENCE_TIMEOUT_SECONDS):
+                session['missing'] = True  # Block enforcement even if settlement fails.
                 self.end_session(session_id, ended_normally=False)
 
     @locked
@@ -146,7 +153,8 @@ class SessionLedger:
 
     def session_is_confirmed(self, session):
         age = (datetime.now() - session['last_seen_at']).total_seconds()
-        return not session.get('missing', False) and 0 <= age < PRESENCE_TIMEOUT_SECONDS
+        return (not session.get('missing', False) and 0 <= age < PRESENCE_TIMEOUT_SECONDS
+                and self.account_health.can_track(session['user']))
 
     @locked
     def player_is_confirmed(self, user, ps5_id):

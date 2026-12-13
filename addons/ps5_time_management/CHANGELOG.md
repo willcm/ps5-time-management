@@ -1,3 +1,54 @@
+# 1.0.7
+
+- Remove the separate Sony child-account setup recommendation and Admin section.
+  Manage limits and notifications in this app only. Shared-play protection and
+  the selected mobile notification device continue to work as before. The UI
+  explains that expired players need to stop themselves; there is no individual
+  logout action.
+
+# 1.0.6
+
+- Keep the console awake while any recent, healthy active player on that console
+  has access and remaining time. Apply this check to every automatic standby path,
+  including warning callbacks. Manual standby remains an explicit override.
+- Reconcile all players before enforcing any limit. Allow 30 seconds to discover
+  players at session start, and tolerate alternating player polls within the same
+  existing presence window. Offline users' balances do not keep a console awake.
+- Add a PIN-gated Admin mobile-notification device selector, Off option, test
+  button and delivery status. An expiry alert includes other active players'
+  remaining time. Delivery runs outside MQTT processing, persists across restarts,
+  deduplicates each daily allowance and retries failures at most three times.
+- Use the Supervisor Core API permission for notifications; no user token is
+  stored in settings. Device selection and test sending require an Admin login.
+- Include Sony child-account setup guidance. This app does not log out individual
+  users or sync Sony's settings; native PlayStation controls must be configured
+  separately. Fortnite split-screen may end when either player leaves.
+
+# 1.0.5
+
+- Record standby as requested, confirmed by fresh PS5-MQTT console feedback, or
+  failed/unconfirmed. MQTT publication alone no longer counts as success. Manual
+  requests return HTTP 202 while pending, and an error if publication fails.
+- Show the latest outcome, recent request history and each account's health in
+  the web interface. Older audit records retain an unknown outcome.
+- Allow one pending request per console. Wait up to 150 seconds for confirmation
+  to accommodate PS5-MQTT's Remote Play retries. Automatic retries wait a further
+  60 seconds and require a currently confirmed, healthy player still over their
+  limit or denied access. Restart/disconnect marks pending requests unconfirmed;
+  it never replays them as successful commands.
+- Discover PSN account identities from MQTT discovery and require fresh account
+  state and availability alongside fresh player sightings. An unavailable,
+  offline, ambiguous, unknown or stale account cannot accrue time or trigger
+  automatic shutdown. Recovery starts a new interval without charging the gap.
+- Retained discovery can identify accounts; retained/duplicate successes cannot
+  enable tracking or confirm standby. Account health must be refreshed after a
+  restart or broker disconnect. Settings and completed statistics are preserved.
+
+Requires PS5-MQTT 1.9.0 or later with per-account presence topics; 1.9.5 includes
+additional standby reliability fixes. This does not renew Sony credentials or
+repair an upstream Remote Play pairing. Confirmation is based on reported console
+state; physical shutdown tests still require a console and player participation.
+
 # 1.0.4
 
 - Charge only intervals bounded by fresh sightings of the same player, less than

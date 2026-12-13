@@ -147,15 +147,27 @@
               <p class="text-xs text-muted-foreground mt-1">Used when no per-user or per-day limit is set</p>
             </div>
             <div>
-              <label class="block text-sm font-medium mb-2">Shutdown Warning Time (minutes)</label>
+              <label class="block text-sm font-medium mb-2">Time Limit Warning (minutes)</label>
               <input type="number" id="warning-time" min="0" class="w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground" placeholder="1">
-              <p class="text-xs text-muted-foreground mt-1">Time before shutdown when warning is shown</p>
+              <p class="text-xs text-muted-foreground mt-1">Warn before each player's time expires</p>
             </div>
             <div class="flex items-center gap-3">
               <input type="checkbox" id="enable-auto-shutdown" class="w-5 h-5 rounded border-border bg-background">
               <label for="enable-auto-shutdown" class="text-sm font-medium cursor-pointer">Enable Auto Shutdown of PS5</label>
             </div>
-            <p class="text-xs text-muted-foreground">When enabled, PS5 will automatically go to standby when time limits are exceeded</p>
+            <p class="text-sm text-muted-foreground">The PS5 stays on while any active player has time left. Automatic standby is requested only when no active player is allowed to continue. A short check at the start of play allows all players to be detected.</p>
+            <p class="text-sm text-muted-foreground">Manage all time limits here. A player whose time has expired needs to stop playing; this app sends a notification and cannot log out individual players.</p>
+            <div>
+              <label for="notification-target" class="block text-sm font-medium mb-2">Time-limit notification device</label>
+              <select id="notification-target" class="w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground">
+                <option value="">Off</option>
+              </select>
+              <p class="text-xs text-muted-foreground mt-1">When a player runs out, send one notification with the other active players' remaining time. Notifications also work when automatic standby is off.</p>
+              <p id="notification-device-status" class="text-sm text-muted-foreground mt-2" role="status"></p>
+              <button id="test-notification-btn" type="button" onclick="testNotification()" class="mt-3 rounded-full border border-border px-4 py-2 text-sm" disabled>Send Test Notification</button>
+              <p id="notification-test-status" class="text-sm text-muted-foreground mt-2" role="status"></p>
+              <p id="last-limit-notification" class="text-xs text-muted-foreground mt-2"></p>
+            </div>
             <button id="save-global-settings-btn" onclick="saveGlobalSettings()" class="save-btn hidden inline-flex items-center gap-2 rounded-full bg-green-600/90 hover:bg-green-600 px-4 py-2 text-sm font-medium text-white shadow-sm">
               <span class="button-text">Save Settings</span>
               <span class="save-btn-checkmark">
@@ -538,9 +550,14 @@
         const response = await fetch('./api/admin/settings');
         const data = await response.json();
         
-        const defaultLimit = data.default_daily_limit_minutes || '';
-        const warningTime = data.warning_before_shutdown_minutes || '';
+        const defaultLimit = data.default_daily_limit_minutes ?? '';
+        const warningTime = data.warning_before_shutdown_minutes ?? '';
         const enableAutoShutdown = data.enable_auto_shutdown !== false;
+        const notificationTarget = data.notification_target || '';
+        await loadNotificationTargets(notificationTarget);
+        const last = data.last_limit_notification;
+        document.getElementById('last-limit-notification').textContent = last
+          ? `Last limit alert: ${last.status === 'sent' ? 'accepted by Home Assistant' : last.status}. ${last.error || last.message}` : '';
         
         document.getElementById('default-daily-limit').value = defaultLimit;
         document.getElementById('warning-time').value = warningTime;
@@ -550,13 +567,15 @@
         originalGlobalSettings = {
           default_daily_limit_minutes: defaultLimit.toString(),
           warning_before_shutdown_minutes: warningTime.toString(),
-          enable_auto_shutdown: enableAutoShutdown
+          enable_auto_shutdown: enableAutoShutdown,
+          notification_target: notificationTarget
         };
         
         // Add change listeners
         document.getElementById('default-daily-limit').addEventListener('input', checkGlobalSettingsChanged);
         document.getElementById('warning-time').addEventListener('input', checkGlobalSettingsChanged);
         document.getElementById('enable-auto-shutdown').addEventListener('change', checkGlobalSettingsChanged);
+        document.getElementById('notification-target').addEventListener('change', checkGlobalSettingsChanged);
         
         // Hide save button initially
         document.getElementById('save-global-settings-btn').classList.add('hidden');
@@ -569,6 +588,7 @@
       const currentDefaultLimit = (document.getElementById('default-daily-limit').value || '').toString();
       const currentWarningTime = (document.getElementById('warning-time').value || '').toString();
       const currentEnableAutoShutdown = document.getElementById('enable-auto-shutdown').checked;
+      const currentTarget = document.getElementById('notification-target').value;
       
       const originalDefaultLimit = (originalGlobalSettings.default_daily_limit_minutes || '').toString();
       const originalWarningTime = (originalGlobalSettings.warning_before_shutdown_minutes || '').toString();
@@ -577,8 +597,11 @@
       const hasChanged = (
         currentDefaultLimit !== originalDefaultLimit ||
         currentWarningTime !== originalWarningTime ||
-        currentEnableAutoShutdown !== originalEnableAutoShutdown
+        currentEnableAutoShutdown !== originalEnableAutoShutdown ||
+        currentTarget !== originalGlobalSettings.notification_target
       );
+      document.getElementById('test-notification-btn').disabled = !currentTarget ||
+        currentTarget !== originalGlobalSettings.notification_target;
       
       const saveBtn = document.getElementById('save-global-settings-btn');
       if (hasChanged) {
@@ -592,6 +615,7 @@
       const defaultDailyLimit = parseInt(document.getElementById('default-daily-limit').value);
       const warningTime = parseInt(document.getElementById('warning-time').value);
       const enableAutoShutdown = document.getElementById('enable-auto-shutdown').checked;
+      const notificationTarget = document.getElementById('notification-target').value;
       
       if (isNaN(defaultDailyLimit) || defaultDailyLimit < 0) {
         alert('Default daily limit must be a valid number >= 0');
@@ -610,7 +634,8 @@
           body: JSON.stringify({
             default_daily_limit_minutes: defaultDailyLimit,
             warning_before_shutdown_minutes: warningTime,
-            enable_auto_shutdown: enableAutoShutdown
+            enable_auto_shutdown: enableAutoShutdown,
+            notification_target: notificationTarget
           })
         });
         
@@ -620,7 +645,8 @@
           originalGlobalSettings = {
             default_daily_limit_minutes: defaultDailyLimit.toString(),
             warning_before_shutdown_minutes: warningTime.toString(),
-            enable_auto_shutdown: enableAutoShutdown
+            enable_auto_shutdown: enableAutoShutdown,
+            notification_target: notificationTarget
           };
           
           // Animate save button
@@ -636,6 +662,46 @@
         }
       } catch (e) {
         alert('Error saving settings: ' + e.message);
+      }
+    }
+
+    async function loadNotificationTargets(selected) {
+      const select = document.getElementById('notification-target');
+      const status = document.getElementById('notification-device-status');
+      select.replaceChildren(new Option('Off', ''));
+      try {
+        const response = await fetch('./api/admin/notification-targets');
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Could not load notification devices');
+        for (const device of data.targets) select.add(new Option(device.name, device.id));
+        if (selected && !data.targets.some(d => d.id === selected)) {
+          select.add(new Option(selected.replace('notify.mobile_app_', '').replaceAll('_', ' ') + ' (unavailable)', selected));
+          status.textContent = 'The saved device is unavailable. Choose another device or check its Home Assistant connection.';
+        } else {
+          status.textContent = data.targets.length ? 'Save a device, then send a test notification.' : 'No mobile devices found. Connect a device with the Home Assistant companion app.';
+        }
+      } catch (error) {
+        if (selected) select.add(new Option(selected.replace('notify.mobile_app_', '').replaceAll('_', ' '), selected));
+        status.textContent = error.message + '. Your saved selection has been preserved.';
+      }
+      select.value = selected;
+      document.getElementById('test-notification-btn').disabled = !selected;
+    }
+
+    async function testNotification() {
+      const button = document.getElementById('test-notification-btn');
+      const status = document.getElementById('notification-test-status');
+      button.disabled = true;
+      status.textContent = 'Sending…';
+      try {
+        const response = await fetch('./api/admin/notification-test', {method: 'POST'});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Notification failed');
+        status.textContent = 'Home Assistant accepted the test. Check your selected device.';
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        checkGlobalSettingsChanged();
       }
     }
 

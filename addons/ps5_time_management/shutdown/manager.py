@@ -3,6 +3,8 @@ import logging
 from datetime import datetime, timedelta
 from threading import Timer
 import sqlite3
+from models.shutdown_ledger import RETRY_DELAY_SECONDS
+from models.shared_play import console_allowances
 import paho.mqtt.client as mqtt
 
 logger = logging.getLogger(__name__)
@@ -14,7 +16,6 @@ mqtt_connected = False  # Will be set by main
 config_dict = {}  # Will be set by main
 user_warning_until = {}  # user -> datetime when warning expires
 warning_timers = {}  # (user, ps5_id) -> Timer
-last_standby_request = {}  # Bound automatic retries and coalesce simultaneous limits.
 
 
 def set_dependencies(tm, mqtt, mqtt_conn, cfg):
@@ -24,42 +25,6 @@ def set_dependencies(tm, mqtt, mqtt_conn, cfg):
     mqtt_client = mqtt
     mqtt_connected = mqtt_conn
     config_dict = cfg
-
-
-def log_shutdown_event(user: str, ps5_id: str, reason: str, mode: str):
-    """Log a shutdown event to the database"""
-    if not time_manager:
-        logger.error("Time manager not initialized")
-        return
-    try:
-        conn = sqlite3.connect(time_manager.db_path)
-        c = conn.cursor()
-        c.execute('''INSERT INTO shutdown_events (user, ps5_id, reason, mode) VALUES (?, ?, ?, ?)''',
-                  (user, ps5_id, reason, mode))
-        conn.commit()
-        conn.close()
-        logger.info(f"Logged shutdown event: user={user}, reason={reason}, mode={mode}")
-    except Exception as e:
-        logger.warning(f"Failed to log shutdown event for {user}: {e}")
-
-
-def has_shutdown_today(user: str) -> bool:
-    """Return True if we have already enforced a shutdown for this user today."""
-    if not time_manager:
-        return False
-    try:
-        today = datetime.now().date().isoformat()
-        conn = sqlite3.connect(time_manager.db_path)
-        c = conn.cursor()
-        c.execute('''SELECT 1 FROM shutdown_events 
-                     WHERE user=? AND substr(created_at,1,10)=? 
-                     LIMIT 1''', (user, today))
-        row = c.fetchone()
-        conn.close()
-        return row is not None
-    except Exception as e:
-        logger.warning(f"Failed to check shutdown today for {user}: {e}")
-        return False
 
 
 def apply_shutdown_policy(user: str, ps5_id: str, reason: str, immediate: bool = False):
@@ -125,59 +90,64 @@ def start_shutdown_warning(user: str, ps5_id: str, delay_seconds=None, reason='t
 
 
 def enforce_standby(ps5_id: str, user: str | None = None, reason: str = 'manual_or_policy'):
-    """Immediately enforce standby mode"""
-    if user and not time_manager.player_is_confirmed(user, ps5_id):
-        return
-    if not mqtt_client:
-        logger.error("MQTT client not initialized")
-        return
-    
-    if not mqtt_connected:
-        logger.error("MQTT client not connected - cannot send standby command")
-        return
-
-    now = datetime.now()
-    if user and ps5_id in last_standby_request:
-        if (now - last_standby_request[ps5_id]).total_seconds() < 30:
-            return
-    
-    global user_warning_until
-    # Retire other pending callbacks for this console after enforcing a limit.
-    for key, timer in list(warning_timers.items()):
-        if key[1] == ps5_id:
-            timer.cancel()
-            warning_timers.pop(key, None)
-            user_warning_until.pop(key[0], None)
-            mqtt_client.publish(f"ps5_time_management/{key[0]}/warning", "OFF", retain=True)
-    if user:
-        # Clear warning sensor (matching format used in publish_user_sensors)
-        user_warning_until.pop(user, None)
+    """Request standby and return an honest outcome; console feedback confirms it."""
+    if not time_manager:
+        return {'success': False, 'status': 'failed', 'error': 'Tracker is not ready', 'http_status': 503}
+    with time_manager.session_lock:
+        if user and (not time_manager.auto_shutdown_enabled()
+                     or not time_manager.player_is_confirmed(user, ps5_id)):
+            return {'success': False, 'status': 'blocked', 'error': 'Player is not confirmed', 'http_status': 409}
+        if user:
+            # Every automatic path (MQTT, timer and warning callback) must pass
+            # the same console-wide check immediately before publishing.
+            shared = console_allowances(time_manager, ps5_id)
+            if shared['eligible'] or shared['settling']:
+                return {'success': False, 'status': 'deferred',
+                        'reason': 'shared_play' if shared['eligible'] else 'confirming_players',
+                        'http_status': 409}
         try:
-            topic = f"ps5_time_management/{user}/warning"
-            mqtt_client.publish(topic, "OFF", retain=True)
-            logger.info(f"Cleared shutdown warning for {user}")
-        except Exception as e:
-            logger.error(f"Failed to clear warning sensor: {e}")
-        
-        # Log the shutdown event
-        log_shutdown_event(user, ps5_id, reason, 'standby')
-    
-    # Send STANDBY command
-    try:
-        topic_prefix = config_dict.get('mqtt_topic_prefix', 'ps5-mqtt')
-        standby_topic = f"{topic_prefix}/{ps5_id}/set/power"
-        # Use QoS 0 for commands (as per ps5-mqtt plugin documentation)
-        result = mqtt_client.publish(standby_topic, "STANDBY", qos=0, retain=False)
-        
-        # Check if publish was successful
-        if result.rc == mqtt.MQTT_ERR_SUCCESS:
-            if user:
-                last_standby_request[ps5_id] = now
-            logger.info(f"Published STANDBY command to {standby_topic} (message_id={result.mid})")
-            if user:
-                logger.info(f"Requested standby for {user} due to: {reason}")
-        else:
-            logger.error(f"Failed to publish STANDBY command - return code: {result.rc}")
-    except Exception as e:
-        logger.error(f"Failed to enforce standby: {e}", exc_info=True)
-
+            time_manager.shutdowns.expire()
+            previous = time_manager.shutdowns.latest(ps5_id)
+            if previous and previous['status'] == 'requested':
+                return {'success': True, 'status': 'requested', 'request': previous, 'http_status': 202}
+            if user and previous and previous['status'] in ('failed', 'confirmed'):
+                age = (datetime.now() - datetime.fromisoformat(previous['updated_at'])).total_seconds()
+                if age < RETRY_DELAY_SECONDS:
+                    return {'success': False, 'status': 'cooldown', 'request': previous, 'http_status': 409}
+            event_id = time_manager.shutdowns.request(ps5_id, user, reason)
+            error = None
+            http_status = 502
+            if not mqtt_client or not mqtt_connected:
+                error = 'MQTT not connected; standby command was not sent'
+                http_status = 503
+            else:
+                # Retire callbacks for this console. A published request cannot be withdrawn.
+                for key, timer in list(warning_timers.items()):
+                    if key[1] == ps5_id:
+                        timer.cancel()
+                        warning_timers.pop(key, None)
+                        user_warning_until.pop(key[0], None)
+                        try:
+                            mqtt_client.publish(f'ps5_time_management/{key[0]}/warning', 'OFF', retain=True)
+                        except Exception:
+                            logger.warning('Could not clear warning sensor')
+                if user:
+                    user_warning_until.pop(user, None)
+                topic = config_dict.get('mqtt_topic_prefix', 'ps5-mqtt').rstrip('/') + f'/{ps5_id}/set/power'
+                try:
+                    result = mqtt_client.publish(topic, 'STANDBY', qos=0, retain=False)
+                    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                        error = f'MQTT rejected the standby command (code {result.rc})'
+                except Exception:
+                    error = 'Could not publish the standby command'
+            if error:
+                time_manager.shutdowns.finish(event_id, 'failed', error)
+                logger.warning(error)
+            else:
+                logger.info('Standby requested for console %s; awaiting confirmation (request %s)', ps5_id, event_id)
+            event = time_manager.shutdowns.latest(ps5_id)
+            return {'success': not error, 'status': event['status'], 'request': event,
+                    **({'error': error} if error else {}), 'http_status': http_status if error else 202}
+        except sqlite3.Error:
+            logger.exception('Could not persist standby request outcome')
+            return {'success': False, 'status': 'failed', 'error': 'Shutdown audit storage unavailable', 'http_status': 503}

@@ -59,6 +59,7 @@ def handle_device_update(ps5_id, data, retained=False):
     new_users = []
     new_game = False
     with time_manager.session_lock:
+        time_manager.shutdowns.observe(ps5_id, data)
         time_manager.expire_sessions()
         latest_device_status.update({
             'ps5_id': ps5_id, 'power': data['power'],
@@ -85,6 +86,8 @@ def handle_device_update(ps5_id, data, retained=False):
                 session['missing'] = True
         if playing:
             for player in players:
+                if not time_manager.account_health.can_track(player):
+                    continue
                 game = data.get('title_name') or 'Unknown Game'
                 existing = next((key for key, s in time_manager.active_sessions.items()
                                  if s['user'] == player and s['ps5_id'] == ps5_id), None)
@@ -93,6 +96,12 @@ def handle_device_update(ps5_id, data, retained=False):
                 else:
                     time_manager.start_session(player, game, ps5_id)
                     new_game = True
+            # Reconcile everyone before checking any limit: list order must
+            # never let an exhausted player shut down a newly joined sibling.
+            time_manager.limit_notifications.observe(ps5_id)
+            for player in players:
+                if not time_manager.player_is_confirmed(player, ps5_id):
+                    continue
                 if not time_manager.get_user_access(player):
                     apply_shutdown_policy_func(player, ps5_id, reason='access_disabled')
                 elif time_manager.check_limit_exceeded(player):
