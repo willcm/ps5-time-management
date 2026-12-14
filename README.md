@@ -2,13 +2,13 @@
 
 [![Open your Home Assistant instance and show the add-on repository.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fwillcm%2Fps5-time-management)
 
-Track PlayStation 5 playtime, manage daily limits and send mobile notifications
+Track PlayStation 5 playtime, manage daily limits, speak warnings and send mobile notifications
 from Home Assistant. All playtime settings are managed here; a separate Sony
 playtime schedule is not required.
 
 ## Shared play
 
-Version **1.0.7** keeps the PS5 on while any active player who is allowed to play
+Version **1.0.9** keeps the PS5 on while any active player who is allowed to play
 still has time remaining.
 
 | Situation | What happens |
@@ -43,6 +43,45 @@ Assistant accepted the notification; check the selected device for receipt.
 No extra Home Assistant automation or Sony playtime configuration is needed for
 these expiry alerts. The add-on uses Home Assistant's internal API permission;
 you do not need to supply a long-lived access token.
+
+### Set up spoken warnings
+
+1. Open **Admin → Global Settings → Spoken warning device**.
+2. Select a discovered device and a **Speech voice service** from Home Assistant.
+3. Save, then select **Play Test Announcement** and listen on that device.
+
+Optionally set **Announcement volume (%)**. Sonos and integrations supporting a
+separate announcement volume use this for speech only; normal TV/music volume
+is unchanged. Leave it blank to use the device's default. Other integrations
+may ignore this override, so check the test on the selected device.
+
+The selector includes any Home Assistant media player advertising both media
+playback and announcement support, regardless of brand. It excludes players
+which can only replace normal playback. Add the device and a text-to-speech
+integration in Home Assistant first; use **Refresh Devices** after adding one.
+Unavailable saved selections are preserved. Nothing is hardcoded to a room,
+device, or speech provider. The add-on uses its existing scoped Core API access.
+
+Spoken alerts use the existing **Time Limit Warning** threshold (0 disables the
+advance warning) and also announce when an allowance expires. If another active
+player can continue, their remaining time is included. Speech works without a
+mobile notification target and with automatic standby disabled. Choose **Off**
+to stop spoken alerts; mobile alerts and standby settings remain independent.
+
+Each warning/expiry is attempted once per player, console, day and allowance.
+Messages are serialized, checked against current settings and balances before
+sending, and dropped after 90 seconds. Accepted messages are not replayed after
+restarts or target changes. A failed or interrupted delivery is shown in Admin
+and is not automatically retried, because it may already have played. The test
+button allows a deliberate retry. Home Assistant accepting a message does not
+prove it was audible. The device handles announcement volume and restoration;
+check this with the test, especially when using TV audio or grouped speakers.
+
+On separated networks, the speaker must be able to fetch the generated audio
+from Home Assistant's advertised internal address (normally TCP 8123). Sonos
+also needs Home Assistant to reach its announcement endpoint on TCP 1443.
+An accepted command followed by silence can mean that the speaker's audio
+download was blocked; check those network flows before increasing the volume.
 
 ## Support This Project
 

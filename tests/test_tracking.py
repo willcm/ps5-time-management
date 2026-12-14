@@ -38,7 +38,7 @@ class TrackingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         Clock.current = datetime(2026, 12, 13, 12)
-        for module in ['models.time_manager', 'models.session_ledger', 'models.account_health', 'models.shutdown_ledger', 'models.shared_play', 'notifications.limits', 'mqtt.handler', 'shutdown.manager', 'routes.api']:
+        for module in ['models.time_manager', 'models.session_ledger', 'models.account_health', 'models.shutdown_ledger', 'models.shared_play', 'notifications.limits', 'notifications.announcements', 'mqtt.handler', 'shutdown.manager', 'routes.api']:
             p = patch(module + '.datetime', Clock)
             p.start()
             self.addCleanup(p.stop)

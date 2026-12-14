@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from models.session_ledger import PRESENCE_TIMEOUT_SECONDS
 from shutdown.manager import enforce_standby
 from notifications.home_assistant import list_targets, send_notification, NotificationError, TARGET_PATTERN
+from notifications.home_assistant import announcement_devices, send_announcement, PLAYER_PATTERN, TTS_PATTERN
 import re
 
 logger = logging.getLogger(__name__)
@@ -635,6 +636,30 @@ def register_admin_routes():
             return jsonify({'status': 'success', 'message': 'Home Assistant accepted the test notification'})
         except NotificationError as exc:
             return jsonify({'error': str(exc)}), 503
+
+    @app.route('/api/admin/announcement-devices', methods=['GET'])
+    def get_announcement_devices():
+        if not session.get('admin_verified'):
+            return jsonify({'error': 'Enter the admin PIN first'}), 401
+        try:
+            return jsonify(announcement_devices())
+        except NotificationError as exc:
+            return jsonify({'error': str(exc)}), 503
+
+    @app.route('/api/admin/announcement-test', methods=['POST'])
+    def announcement_test():
+        if not session.get('admin_verified'):
+            return jsonify({'error': 'Enter the admin PIN first'}), 401
+        target, engine = time_manager.announcements.settings()
+        if not target or not engine:
+            return jsonify({'error': 'Save an announcement device and speech voice service first'}), 400
+        try:
+            send_announcement(target, engine,
+                'This is a test from PS5 Time Management. Spoken time warnings are connected.',
+                volume=time_manager.announcements.volume())
+            return jsonify({'status': 'success', 'message': 'Home Assistant accepted the spoken test. Listen on the selected device.'})
+        except NotificationError as exc:
+            return jsonify({'error': str(exc)}), 503
     
     @app.route('/api/admin/users', methods=['GET'])
     def get_admin_users():
@@ -724,6 +749,10 @@ def register_admin_routes():
             'enable_auto_shutdown': enable_auto_shutdown,
             'notification_target': time_manager.get_global_setting('notification_target', ''),
             'last_limit_notification': time_manager.limit_notifications.latest(),
+            'announcement_target': time_manager.get_global_setting('announcement_target', ''),
+            'announcement_tts_entity': time_manager.get_global_setting('announcement_tts_entity', ''),
+            'announcement_volume': time_manager.announcements.volume(),
+            'last_announcement': time_manager.announcements.latest(),
             'shared_play_policy': 'any_active_player_with_time'
         })
     
@@ -756,6 +785,33 @@ def register_admin_routes():
                 except NotificationError as exc:
                     return jsonify({'error': str(exc)}), 503
             validated['notification_target'] = target
+        if any(key in data for key in ('announcement_target', 'announcement_tts_entity', 'announcement_volume')):
+            if not session.get('admin_verified'):
+                return jsonify({'error': 'Enter the admin PIN first'}), 401
+            if 'announcement_volume' in data:
+                volume = data['announcement_volume']
+                if volume is not None and (type(volume) is not int or not 1 <= volume <= 100):
+                    return jsonify({'error': 'Announcement volume must be 1–100, or blank for device default'}), 400
+                validated['announcement_volume'] = '' if volume is None else volume
+            saved_target, saved_engine = time_manager.announcements.settings()
+            target = data.get('announcement_target', saved_target)
+            engine = data.get('announcement_tts_entity', saved_engine)
+            if not isinstance(target, str) or (target and not PLAYER_PATTERN.fullmatch(target)):
+                return jsonify({'error': 'Select an announcement device or Off'}), 400
+            if not isinstance(engine, str) or (engine and not TTS_PATTERN.fullmatch(engine)):
+                return jsonify({'error': 'Select a speech voice service'}), 400
+            if target and not engine:
+                return jsonify({'error': 'Select a speech voice service for announcements'}), 400
+            if target and (target, engine) != (saved_target, saved_engine):
+                try:
+                    devices = announcement_devices()
+                    if not any(d['id'] == target and d['available'] for d in devices['targets']):
+                        return jsonify({'error': 'That announcement device is unavailable or unsupported'}), 400
+                    if not any(d['id'] == engine and d['available'] for d in devices['engines']):
+                        return jsonify({'error': 'That speech voice service is unavailable'}), 400
+                except NotificationError as exc:
+                    return jsonify({'error': str(exc)}), 503
+            validated.update(announcement_target=target, announcement_tts_entity=engine)
         with sqlite3.connect(time_manager.db_path) as conn:
             conn.executemany('''INSERT INTO global_settings (key,value) VALUES (?,?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value''',

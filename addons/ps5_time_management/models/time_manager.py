@@ -10,6 +10,7 @@ from models.session_ledger import SessionLedger
 from models.account_health import AccountHealth
 from models.shutdown_ledger import ShutdownLedger
 from notifications.limits import LimitNotifications
+from notifications.announcements import SpokenAnnouncements
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ class PS5TimeManager(SessionLedger):
         self.account_health = AccountHealth(db_path, self.config.get('mqtt_topic_prefix', 'ps5-mqtt'), self.session_lock)
         self.shutdowns = ShutdownLedger(db_path)
         self.limit_notifications = LimitNotifications(self)
+        self.announcements = SpokenAnnouncements(self)
         self.recover_interrupted_sessions()
         self.user_limits = {}
         self.timer_thread = None
@@ -502,7 +504,6 @@ class PS5TimeManager(SessionLedger):
     
     def get_user_limit_for_today(self, user):
         """Get the time limit for the user based on today's day of week"""
-        from datetime import datetime
         today = datetime.now()
         day_name = today.strftime('%A').lower()  # 'monday', 'tuesday', etc.
         

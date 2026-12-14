@@ -168,6 +168,28 @@
               <p id="notification-test-status" class="text-sm text-muted-foreground mt-2" role="status"></p>
               <p id="last-limit-notification" class="text-xs text-muted-foreground mt-2"></p>
             </div>
+            <div class="border-t border-border pt-4">
+              <label for="announcement-target" class="block text-sm font-medium mb-2">Spoken warning device</label>
+              <select id="announcement-target" class="w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground">
+                <option value="">Off</option>
+              </select>
+              <p class="text-xs text-muted-foreground mt-1">Speak once at the warning time above and once when a player's time expires. Expiry announcements include other active players' remaining time. These also work with automatic standby off.</p>
+              <label for="announcement-tts" class="block text-sm font-medium mt-3 mb-2">Speech voice service</label>
+              <select id="announcement-tts" class="w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground">
+                <option value="">Select a voice service</option>
+              </select>
+              <p class="text-xs text-muted-foreground mt-1">Devices and voice services come from Home Assistant. Only players that advertise announcement support are listed; playback restoration is handled by the device.</p>
+              <label for="announcement-volume" class="block text-sm font-medium mt-3 mb-2">Announcement volume (%)</label>
+              <input type="number" id="announcement-volume" min="1" max="100" class="w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground" placeholder="Device default">
+              <p class="text-xs text-muted-foreground mt-1">Optional. Supported by Sonos and integrations with a separate announcement volume. Normal TV/music volume is unchanged; other devices use their own volume setting.</p>
+              <p id="announcement-device-status" class="text-sm text-muted-foreground mt-2" role="status"></p>
+              <div class="flex flex-wrap gap-2 mt-3">
+                <button type="button" onclick="refreshAnnouncementDevices()" class="rounded-full border border-border px-4 py-2 text-sm">Refresh Devices</button>
+                <button id="test-announcement-btn" type="button" onclick="testAnnouncement()" class="rounded-full border border-border px-4 py-2 text-sm" disabled>Play Test Announcement</button>
+              </div>
+              <p id="announcement-test-status" class="text-sm text-muted-foreground mt-2" role="status"></p>
+              <p id="last-announcement" class="text-xs text-muted-foreground mt-2"></p>
+            </div>
             <button id="save-global-settings-btn" onclick="saveGlobalSettings()" class="save-btn hidden inline-flex items-center gap-2 rounded-full bg-green-600/90 hover:bg-green-600 px-4 py-2 text-sm font-medium text-white shadow-sm">
               <span class="button-text">Save Settings</span>
               <span class="save-btn-checkmark">
@@ -205,6 +227,9 @@
     let pinEntered = '';
     let originalGlobalSettings = {};
     let originalUserLimits = {};
+    let announcementTargetsAvailable = new Set();
+    let announcementEnginesAvailable = new Set();
+    let announcementTestInProgress = false;
 
     function updatePinDisplay() {
       for (let i = 0; i < 4; i++) {
@@ -555,6 +580,14 @@
         const enableAutoShutdown = data.enable_auto_shutdown !== false;
         const notificationTarget = data.notification_target || '';
         await loadNotificationTargets(notificationTarget);
+        const announcementTarget = data.announcement_target || '';
+        const announcementTts = data.announcement_tts_entity || '';
+        const announcementVolume = data.announcement_volume == null ? '' : String(data.announcement_volume);
+        document.getElementById('announcement-volume').value = announcementVolume;
+        await loadAnnouncementDevices(announcementTarget, announcementTts);
+        const spoken = data.last_announcement;
+        document.getElementById('last-announcement').textContent = spoken
+          ? `Last spoken alert: ${spoken.status === 'accepted' ? 'accepted by Home Assistant' : spoken.status}. ${spoken.error || spoken.message || ''}` : '';
         const last = data.last_limit_notification;
         document.getElementById('last-limit-notification').textContent = last
           ? `Last limit alert: ${last.status === 'sent' ? 'accepted by Home Assistant' : last.status}. ${last.error || last.message}` : '';
@@ -568,7 +601,10 @@
           default_daily_limit_minutes: defaultLimit.toString(),
           warning_before_shutdown_minutes: warningTime.toString(),
           enable_auto_shutdown: enableAutoShutdown,
-          notification_target: notificationTarget
+          notification_target: notificationTarget,
+          announcement_target: announcementTarget,
+          announcement_tts_entity: announcementTts,
+          announcement_volume: announcementVolume
         };
         
         // Add change listeners
@@ -576,6 +612,10 @@
         document.getElementById('warning-time').addEventListener('input', checkGlobalSettingsChanged);
         document.getElementById('enable-auto-shutdown').addEventListener('change', checkGlobalSettingsChanged);
         document.getElementById('notification-target').addEventListener('change', checkGlobalSettingsChanged);
+        document.getElementById('announcement-target').addEventListener('change', checkGlobalSettingsChanged);
+        document.getElementById('announcement-tts').addEventListener('change', checkGlobalSettingsChanged);
+        document.getElementById('announcement-volume').addEventListener('input', checkGlobalSettingsChanged);
+        updateAnnouncementTestButton();
         
         // Hide save button initially
         document.getElementById('save-global-settings-btn').classList.add('hidden');
@@ -598,10 +638,14 @@
         currentDefaultLimit !== originalDefaultLimit ||
         currentWarningTime !== originalWarningTime ||
         currentEnableAutoShutdown !== originalEnableAutoShutdown ||
-        currentTarget !== originalGlobalSettings.notification_target
+        currentTarget !== originalGlobalSettings.notification_target ||
+        document.getElementById('announcement-target').value !== (originalGlobalSettings.announcement_target || '') ||
+        document.getElementById('announcement-tts').value !== (originalGlobalSettings.announcement_tts_entity || '') ||
+        document.getElementById('announcement-volume').value !== (originalGlobalSettings.announcement_volume || '')
       );
       document.getElementById('test-notification-btn').disabled = !currentTarget ||
         currentTarget !== originalGlobalSettings.notification_target;
+      updateAnnouncementTestButton();
       
       const saveBtn = document.getElementById('save-global-settings-btn');
       if (hasChanged) {
@@ -616,6 +660,18 @@
       const warningTime = parseInt(document.getElementById('warning-time').value);
       const enableAutoShutdown = document.getElementById('enable-auto-shutdown').checked;
       const notificationTarget = document.getElementById('notification-target').value;
+      const announcementTarget = document.getElementById('announcement-target').value;
+      const announcementTts = document.getElementById('announcement-tts').value;
+      const volumeText = document.getElementById('announcement-volume').value.trim();
+      const announcementVolume = volumeText === '' ? null : Number(volumeText);
+      if (announcementVolume !== null && (!Number.isInteger(announcementVolume) || announcementVolume < 1 || announcementVolume > 100)) {
+        alert('Announcement volume must be 1–100, or blank for device default');
+        return;
+      }
+      if (announcementTarget && !announcementTts) {
+        alert('Select a speech voice service for announcements');
+        return;
+      }
       
       if (isNaN(defaultDailyLimit) || defaultDailyLimit < 0) {
         alert('Default daily limit must be a valid number >= 0');
@@ -635,7 +691,10 @@
             default_daily_limit_minutes: defaultDailyLimit,
             warning_before_shutdown_minutes: warningTime,
             enable_auto_shutdown: enableAutoShutdown,
-            notification_target: notificationTarget
+            notification_target: notificationTarget,
+            announcement_target: announcementTarget,
+            announcement_tts_entity: announcementTts,
+            announcement_volume: announcementVolume
           })
         });
         
@@ -646,7 +705,10 @@
             default_daily_limit_minutes: defaultDailyLimit.toString(),
             warning_before_shutdown_minutes: warningTime.toString(),
             enable_auto_shutdown: enableAutoShutdown,
-            notification_target: notificationTarget
+            notification_target: notificationTarget,
+            announcement_target: announcementTarget,
+            announcement_tts_entity: announcementTts,
+            announcement_volume: volumeText
           };
           
           // Animate save button
@@ -662,6 +724,84 @@
         }
       } catch (e) {
         alert('Error saving settings: ' + e.message);
+      }
+    }
+
+    function updateAnnouncementTestButton() {
+      const target = document.getElementById('announcement-target').value;
+      const engine = document.getElementById('announcement-tts').value;
+      document.getElementById('test-announcement-btn').disabled = announcementTestInProgress ||
+        !target || !engine || target !== originalGlobalSettings.announcement_target ||
+        engine !== originalGlobalSettings.announcement_tts_entity ||
+        document.getElementById('announcement-volume').value !== (originalGlobalSettings.announcement_volume || '') ||
+        !announcementTargetsAvailable.has(target) || !announcementEnginesAvailable.has(engine);
+    }
+
+    async function loadAnnouncementDevices(target, engine) {
+      const targetSelect = document.getElementById('announcement-target');
+      const engineSelect = document.getElementById('announcement-tts');
+      const status = document.getElementById('announcement-device-status');
+      targetSelect.replaceChildren(new Option('Off', ''));
+      engineSelect.replaceChildren(new Option('Select a voice service', ''));
+      announcementTargetsAvailable = new Set();
+      announcementEnginesAvailable = new Set();
+      function populate(select, devices, selected, available) {
+        for (const device of devices) {
+          const option = new Option(device.name + (device.available ? '' : ' (unavailable)'), device.id);
+          option.disabled = !device.available;
+          select.add(option);
+          if (device.available) available.add(device.id);
+        }
+        if (selected && !devices.some(d => d.id === selected)) {
+          select.add(new Option(selected + ' (unavailable)', selected));
+        }
+      }
+      try {
+        const response = await fetch('./api/admin/announcement-devices');
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Could not discover announcement devices');
+        populate(targetSelect, data.targets, target, announcementTargetsAvailable);
+        populate(engineSelect, data.engines, engine, announcementEnginesAvailable);
+        if ((target && !announcementTargetsAvailable.has(target)) ||
+            (engine && !announcementEnginesAvailable.has(engine))) {
+          status.textContent = 'A saved device or voice service is unavailable. Your selection has been preserved.';
+        } else if (!announcementTargetsAvailable.size || !announcementEnginesAvailable.size) {
+          status.textContent = 'Connect an announcement-capable media player and a text-to-speech service in Home Assistant, then refresh.';
+        } else {
+          status.textContent = 'Choose a device and voice service, save settings, then play a test.';
+        }
+      } catch (error) {
+        if (target) targetSelect.add(new Option(target, target));
+        if (engine) engineSelect.add(new Option(engine, engine));
+        status.textContent = error.message + '. Your saved selections have been preserved.';
+      }
+      targetSelect.value = target;
+      engineSelect.value = engine;
+      updateAnnouncementTestButton();
+    }
+
+    async function refreshAnnouncementDevices() {
+      await loadAnnouncementDevices(document.getElementById('announcement-target').value,
+                                    document.getElementById('announcement-tts').value);
+      checkGlobalSettingsChanged();
+    }
+
+    async function testAnnouncement() {
+      if (document.getElementById('test-announcement-btn').disabled) return;
+      const status = document.getElementById('announcement-test-status');
+      announcementTestInProgress = true;
+      updateAnnouncementTestButton();
+      status.textContent = 'Sending spoken test…';
+      try {
+        const response = await fetch('./api/admin/announcement-test', {method: 'POST'});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Announcement failed');
+        status.textContent = data.message;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        announcementTestInProgress = false;
+        updateAnnouncementTestButton();
       }
     }
 

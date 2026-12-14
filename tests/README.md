@@ -12,6 +12,27 @@ MQTT client. They never contact Home Assistant, Sony or a PS5. The frontend test
 execute the shipped JavaScript against simulated API responses and DOM elements;
 they verify behavior, not a browser screenshot or CSS layout.
 
+## Spoken warning coverage (1.0.8)
+
+111 Python tests, 20 frontend tests and the parent workspace's six migration
+tests passed. `test_announcements.py` exercises capability-based discovery,
+speech-service selection, encoded messages, unavailable devices, PIN checks,
+atomic settings validation, warning/expiry timing, shared-play message content,
+Off, stale updates, setting/allowance changes, restart deduplication, interrupted
+delivery, serial playback and network failures outside the tracking lock.
+The existing weekday-limit tests now use the same controlled clock as tracking.
+
+Admin UI checks cover discovery, saved and unavailable selections, refresh,
+unsaved-change test gating, Off, service acceptance and visible failures.
+An accepted live test still requires someone to confirm the audio was heard;
+no test infers audibility from a successful Home Assistant service response.
+
+Version 1.0.9 passes 114 Python and 22 frontend tests, including volume bounds,
+PIN protection, persistence, blank/default behavior, unsaved-volume test gating,
+and using the configured override for both tests and automatic announcements.
+The override is passed with the announcement; normal speaker volume is never
+changed with a separate volume-setting action.
+
 Version 1.0.5 verification: 72 Python tests and 8 frontend tests passed. The parent
 workspace's six existing deployment/migration tests also passed. The new coverage
 includes all five example players, both Eddie and Thomas, unknown/stale/failed PSN

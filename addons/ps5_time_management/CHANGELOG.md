@@ -1,3 +1,26 @@
+# 1.0.9
+
+- Add a configurable announcement volume in Admin, including device-default
+  mode and validation. Sonos and other integrations supporting a separate
+  announcement volume use it without changing normal TV or music volume.
+- Preserve device discovery, warning timing, independent phone alerts and
+  existing allowances. Both automatic speech and the test use the saved volume.
+
+# 1.0.8
+
+- Add an Admin spoken-warning device and speech-service selector, discovered
+  from Home Assistant capabilities rather than fixed names or speaker brands.
+  Include Off, refresh, unavailable-device feedback, and a PIN-gated spoken test.
+- Announce the configured warning threshold and allowance expiry, including
+  other active players' remaining time. Works independently of mobile alerts
+  and automatic standby. Use Home Assistant's announcement overlay feature.
+- Persist and deduplicate spoken events across restarts, discard stale warnings,
+  serialize delivery, and keep speech/network failures outside tracking locks.
+  Report acceptance separately from audibility; do not automatically repeat an
+  ambiguous failed delivery. Preserve existing settings, tracking and statistics.
+- Use the shared clock consistently when selecting weekday limits so the
+  existing time-controlled tests do not depend on the machine's real weekday.
+
 # 1.0.7
 
 - Remove the separate Sony child-account setup recommendation and Admin section.

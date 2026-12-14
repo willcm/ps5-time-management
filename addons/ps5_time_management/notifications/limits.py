@@ -26,6 +26,10 @@ class LimitNotifications:
 
     def observe(self, ps5_id):
         """Called after ALL players have been reconciled, under the session lock."""
+        try:
+            self.tm.announcements.observe(ps5_id)
+        except Exception:
+            logger.exception('Could not queue spoken warning; tracking continues')
         target = self.tm.get_global_setting('notification_target', '')
         if not target:
             return

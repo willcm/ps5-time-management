@@ -329,6 +329,7 @@ def main():
     db_path = config.get('database_path', '/data/ps5_time_management.db')
     time_manager = PS5TimeManager(db_path, config)
     time_manager.limit_notifications.start()
+    time_manager.announcements.start()
     
     # Register all Flask routes now that time_manager is initialized
     register_all_routes()
